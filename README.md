@@ -9,10 +9,55 @@ with the features containers need that the stock kernel leaves out, and the reci
 | `unkernel-net-tickfix` | That fix, plus bridge devices; the `bpf` system call and cgroup BPF; keyrings; cgroup v2 `cpu`, `cpuset` and `memory` controllers. No netfilter, no seccomp | 11.6 MB |
 | `unkernel-netfilter-tickfix` | Everything in `unkernel-net-tickfix`, plus netfilter: connection tracking, NAT, iptables (legacy) and nftables, bridge netfilter. No seccomp | 12.1 MB |
 | `unkernel-net`, `unkernel-netfilter` (release `v040e142`) | The earlier builds, **without the fix. Superseded: do not use them where memory can run out** | 11.6 / 12.1 MB |
+| `unkernel-stock-ad23026`, `unkernel-net-ad23026`, `unkernel-netfilter-ad23026` (release `vad23026`) | **Experimental**, for a newer unkernel: see [the section below](#experimental-kernels-for-a-newer-unkernel-upstream-commit-ad23026). They do not work with the SDK the other rows are for | 12.7 / 12.7 / 12.7 MB |
 
 Download them from the [releases](../../releases) (the `-tickfix` files are in `v040e142-tickfix`), or as OCI artifacts from
 `ghcr.io/johnhenry/unkernel-kernels` (tags `stock-tickfix-040e142`, `net-tickfix-040e142`, `netfilter-tickfix-040e142`; one
 `application/wasm` layer whose digest is the file's sha256). Checksums are in [`SHA256SUMS`](SHA256SUMS).
+
+## Experimental: kernels for a newer unkernel (upstream commit ad23026)
+
+Release [`vad23026`](../../releases/tag/vad23026) and OCI tags `stock-ad23026`, `net-ad23026`, `netfilter-ad23026` hold three **experimental**
+builds of upstream [`pithings/unkernel`](https://github.com/pithings/unkernel) at commit
+[`ad2302694d52105f94d9ea5afeaf92ad22deca12`](https://github.com/pithings/unkernel/commit/ad2302694d52105f94d9ea5afeaf92ad22deca12)
+(upstream main of 2026-11-30; Linux 7.3.4; the emulator ABI, `KW_ABI_VERSION`, is 4 there, where it was 2 at 040e142). They are additional files:
+the 040e142 releases, tags and files above are unchanged.
+
+| File | What it is | Bytes | sha256 |
+|---|---|---|---|
+| `unkernel-stock-ad23026.wasm` | Upstream's kernel at that commit, unmodified (`uname -r`: `7.3.4+`) | 12,691,517 | `9bec8fc6d6c51a189aea263458f3fcb0dbee3d7de9cfa564d7720c9778558363` |
+| `unkernel-net-ad23026.wasm` | Stock plus cgroup v2 `cpu` (with `cpu.max`), `cpuset` and `memory` controllers on the single-CPU kernel, keyrings, and bpf(2) for cgroup device programs only (`7.3.4-dib-net+`) | 12,661,305 | `79c34c0bd0ad38c377b102b86f6489e6a6a616f21f87637a3013ec9a41689180` |
+| `unkernel-netfilter-ad23026.wasm` | `net` plus legacy iptables, `REDIRECT` and bridge netfilter (`7.3.4-dib-netfilter+`) | 12,683,127 | `34ca41881d88eb638a1ecc2fcdf9cf160bcd349a5a74cdf4cf3afa59ae31cd7e` |
+
+**Why the `net` and `netfilter` changes are smaller than before.** Upstream's `kw_defconfig` at this commit already has bridge, veth, netfilter, connection
+tracking, nf_tables and NAT, and its multi-CPU config (`kw_smp.config`) already has the memory, cpu and cpuset controllers, keyrings and a bpf(2) for cgroup
+device filters. The fragments in [`build-ad23026/fragments/`](build-ad23026/fragments) request only what the single-CPU kernel still lacks
+(see the comments in them). The complete final configurations are in [`configs/ad23026/`](configs/ad23026) (single-CPU and SMP; there is no `.config` of the stock build here).
+
+**Patches applied** (`net` and `netfilter` only; `stock` has none; see [`build-ad23026/patches/README.md`](build-ad23026/patches/README.md)):
+
+- `linux/0001-kconfig-allow-CPUSETS-on-uniprocessor-kernels.patch`: upstream sets `CPUSETS` only in its multi-CPU config, and `CPUSETS` has `depends on SMP`; the patch drops that dependency so the single-CPU kernel can have the cpuset controller.
+- `linux/0002-cpuset-define-the-UP-no-op-dl_rebuild_rd_accounting.patch`: with `CPUSETS` on a single-CPU kernel the code references `dl_rebuild_rd_accounting()`, whose definition sits under `#ifdef CONFIG_SMP`; the patch adds a no-op. An undefined kernel symbol becomes a WebAssembly import that the host has to stub.
+- `0001-build-extra-frags.patch`: a two-line hook in upstream's `kernel/build.sh` (`KW_EXTRA_FRAGS`) so the extra fragments are merged into both the single-CPU and the SMP kernel and checked by upstream's own `check_config`.
+
+**No timer-tick patch.** The `-tickfix` builds above add a patch so that the kernel polls its timer from `cond_resched()`. This generation does not carry it: upstream
+has its own commit for the same purpose at this commit (`arch_cond_resched_poll()`, polling one call in 128 per CPU). The two were compared by reading and by behaviour:
+the out-of-memory workload (five rounds per boot) ended with the offending process killed and the machine still answering in all 25 rounds, on the stock kernel (3 boots)
+and on the `net` kernel (2 boots).
+
+**Rebuild.** `build-ad23026/build.sh stock`, then `net` and `netfilter` (same method as [How they are built](#how-they-are-built); volume `dib-kbuild-ad23026`; same Dockerfile and toolchain:
+clang and lld 22.1.8, Zig 0.16.0, Node 24.22.3). `net` and `netfilter` build on the tree the `stock` build creates. Rebuilding `net` and `netfilter` over an existing tree gave files
+with the same sha256. As with the scripts above, these are copies with paths adjusted for this layout and have not been re-run from here.
+
+**Compatibility, strictly.**
+
+- These kernels work only with an SDK built from upstream at or after commit ad23026. They do **not** work with `unkernel@0.2.0-261119-040e142`: the host interface changed (the new kernels import functions that SDK does not provide).
+- The kernels from the 040e142 releases above do not work with an SDK at or after ad23026: their base lacks the `kwbox` binary the newer SDK starts.
+- bpf(2) in `net` and `netfilter` is upstream's `BPF_CGDEV_ONLY`: it loads, attaches, detaches and queries cgroup device programs (what runc and crun use), and loads a CGROUP_SKB program that does not touch its context. Every other bpf command, such as creating a map or loading any other program type, fails with `EINVAL`. The 040e142 `net` kernels had a full bpf(2); these do not.
+
+**What was tested.** Under Node: boot, container runtime (crun with its default cgroup manager), network and out-of-memory tests, on the kernels they apply to; the `netfilter` kernel also ran a Kubernetes control plane with its pod-network, Services and NetworkPolicy tests.
+In Chromium: a browser test suite, including taking and restoring a snapshot of a 2 GiB machine.
+**Not tested:** Firefox or Safari; any long-running or adversarial load; any security review. Experimental means exactly that.
 
 ## The out-of-memory hang, and the fix
 
