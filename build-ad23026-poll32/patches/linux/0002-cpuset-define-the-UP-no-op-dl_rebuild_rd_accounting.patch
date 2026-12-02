@@ -1,0 +1,40 @@
+From e0b2890979bafa73cbb5e6bae49f71ca34c6d27a Mon Sep 17 00:00:00 2001
+From: unk8s <unk8s@localhost>
+Date: Tue, 17 Nov 2026 14:20:00 +0100
+Subject: [PATCH] cpuset: define the UP no-op dl_rebuild_rd_accounting()
+
+The first half of gregbell/linux-wasm-unk8s commit e0b28909 ("wasm: resolve
+the undefined symbols the unk8s config exposes"), unmodified; the second half
+(a get_vm_area() stub for the BPF arena) is dropped at the 2026-11-30 pin:
+upstream's "bpf: leave arena maps out with a flat vmalloc" removes the arena,
+and the net kernels no longer set BPF_SYSCALL (see fragments/net.config).
+
+An undefined kernel symbol becomes a wasm import that the host stubs
+with a trap, so every unresolved reference is a latent crash.
+CPUSETS=y on a uniprocessor kernel compiles the extern declaration of
+dl_rebuild_rd_accounting() into partition_sched_domains() (topology.c
+is built on UP in this tree), but the definition in cpuset.c sits
+inside #ifdef CONFIG_SMP. Define the UP no-op next to the existing UP
+rebuild_sched_domains_locked() stub.
+---
+ kernel/cgroup/cpuset.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
+index 86b592199..4d3744976 100644
+--- a/kernel/cgroup/cpuset.c
++++ b/kernel/cgroup/cpuset.c
+@@ -1078,6 +1078,10 @@ void rebuild_sched_domains_locked(void)
+ void rebuild_sched_domains_locked(void)
+ {
+ }
++
++void dl_rebuild_rd_accounting(void)
++{
++}
+ #endif /* CONFIG_SMP */
+
+ static void rebuild_sched_domains_cpuslocked(void)
+--
+2.47.3
+
