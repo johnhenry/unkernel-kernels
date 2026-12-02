@@ -16,6 +16,44 @@ Download them from the [releases](../../releases) (the `-tickfix` files are in `
 `ghcr.io/johnhenry/unkernel-kernels` (tags `stock-tickfix-040e142`, `net-tickfix-040e142`, `netfilter-tickfix-040e142`; one
 `application/wasm` layer whose digest is the file's sha256). Checksums are in [`SHA256SUMS`](SHA256SUMS).
 
+## Edge builds
+
+An edge build is the stock, net and netfilter kernel built from the head of upstream unkernel, together with an SDK package built from the same commit, by the
+[Edge workflow](.github/workflows/edge.yml) on GitHub's hosted runners. It runs weekly (Monday) and on request, and it publishes only when its own checks pass; a failed
+scheduled run opens an issue in this repository that names the failed step. A build takes a few hours; one a week is enough because nothing here moves to a new upstream commit
+without a person choosing it.
+
+**They are untested beyond the checks below and are not supported.** Use a pinned release (below) for anything that matters.
+
+| Kernel | Checks (Node, no browser, 1 CPU) |
+|---|---|
+| all three | boot; a command runs and its output and exit status come back; a program reads stdin; `uname`; two boots with 128 MiB of memory, each running a process out of memory five times: the offender is killed and the machine still answers |
+| `net`, `netfilter` | a bridge and a veth pair can be created; the cgroup v2 controllers `memory`, `cpu`, `cpuset`, `pids` are listed; `memory.max` and `cpu.max` are accepted; a process over `memory.max` is killed twice in one boot and the machine still answers |
+| `netfilter` | the legacy iptables tables, the targets `MASQUERADE`, `REDIRECT` and `DNAT`, and connection tracking are present (read from `/proc/net`; no rule is loaded) |
+
+Not checked: browsers, containers, snapshots, anything with two or more CPUs, long-running or adversarial load, network traffic, security. The script is
+[`tests/edge-check.mjs`](tests/edge-check.mjs); it needs only Node 24 or later and the SDK package of the same run.
+
+**Which SDK.** An edge kernel works only with the SDK package built in the same run: `unkernel-edge.tgz`, an asset of the prerelease
+[`edge`](../../releases/tag/edge) (`edge.json` and `SHA256SUMS` next to it). It is upstream's JavaScript at the same commit with the open upstream pull request 23 merged (the run fails when
+that no longer merges), its kernel is the stock build of the run, and its guest GL renderer and Vulkan translator are copied from the newest published `unkernel` package, not built here.
+The interface between a kernel and its SDK changes between upstream commits, and an edge kernel of one week may not boot with the SDK of another.
+
+**Pulling one.** Every kernel is an OCI artifact with one `application/wasm` layer; the annotation `org.opencontainers.image.revision` is the upstream commit.
+
+```sh
+oras pull ghcr.io/johnhenry/unkernel-kernels:edge-net                  # rolling: the latest edge build of the net kernel (edge-stock, edge-netfilter likewise)
+oras pull ghcr.io/johnhenry/unkernel-kernels:net-<short commit>-edge   # the same build under a tag that is written once and never moved
+curl -LO https://github.com/johnhenry/unkernel-kernels/releases/download/edge/unkernel-edge.tgz
+```
+
+**How a pinned release differs.** A release such as `vad23026-poll32` is built by hand from a named upstream commit, its files and checksums are listed in its notes and in
+[`SHA256SUMS`](SHA256SUMS), and it never changes. `edge-*` and the `edge` release are replaced by every published run (the `<kind>-<short commit>-edge` tags are not), they are not
+listed in `SHA256SUMS`, and nothing is signed. The workflow writes no release or tag except `edge` (and the OCI tags named above).
+
+**The recipe.** [`recipe/`](recipe) builds any upstream commit (`UPSTREAM_COMMIT=<hash> recipe/build.sh fetch|toolchain|variant <kind>|sdk`) with the same fragments and patches as
+[`build-ad23026-poll32/`](build-ad23026-poll32), which stays as the record of that release. A patch that no longer applies stops the build and the error names it.
+
 ## Experimental: the ad23026 kernels with the timer poll once per 32 calls (`-poll32`)
 
 Release [`vad23026-poll32`](../../releases/tag/vad23026-poll32) and OCI tags `stock-ad23026-poll32`, `net-ad23026-poll32`, `netfilter-ad23026-poll32` hold the three kernels of the next
