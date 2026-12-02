@@ -364,7 +364,7 @@ jobs:
           notes="$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$jobid/annotations" --jq '[.[] | select(.annotation_level=="failure") | "- " + (.title // "error") + ": " + .message] | .[0:5] | join("\n")' 2>/dev/null || true)"
           title="Edge build failed: $step"
           if [ -n "$COMMIT" ]; then up="upstream commit [\`${COMMIT:0:12}\`](https://github.com/$UPSTREAM/commit/$COMMIT)"; else up="upstream commit: not resolved"; fi
-          body="The scheduled Edge run failed in the job \"$jobname\", step \"$step\".
+          body="The Edge run failed (a scheduled run, or a manual run that asked for a report) in the job \"$jobname\", step \"$step\".
 
           - $up
           - run: $RUN_URL
