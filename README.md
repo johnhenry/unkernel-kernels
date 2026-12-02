@@ -20,10 +20,10 @@ Download them from the [releases](../../releases) (the `-tickfix` files are in `
 
 An edge build is the stock, net and netfilter kernel built from the head of upstream unkernel, together with an SDK package built from the same commit, by the
 [Edge workflow](.github/workflows/edge.yml) on GitHub's hosted runners. It runs weekly (Monday) and on request, and it publishes only when its own checks pass; a failed
-scheduled run opens an issue in this repository that names the failed step. A build takes a few hours; one a week is enough because nothing here moves to a new upstream commit
-without a person choosing it.
+scheduled run opens an issue in this repository that names the failed step. The first run of the workflow took about 1 hour 54 minutes for the build (52 minutes of it the patched linker, which is cached afterwards) and later ones about 32 minutes, plus about 3 minutes for the checks.
+One run a week is enough because nothing here moves to a new upstream commit without a person choosing it.
 
-**They are untested beyond the checks below and are not supported.** Use a pinned release (below) for anything that matters.
+**They are untested beyond the checks below and are not supported.** Use a pinned release (below) for anything that matters. An edge kernel is built on a hosted x86-64 runner, not in the arm64 container of the pinned releases, and is not byte-identical to a pinned build of the same commit.
 
 | Kernel | Checks (Node, no browser, 1 CPU) |
 |---|---|

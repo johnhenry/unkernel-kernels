@@ -56,7 +56,7 @@ env:
   # an upstream ref used when a run names none (empty: the head of upstream's default branch)
   DEFAULT_UPSTREAM_REF: ""
   # the upstream pull request merged into the SDK source when a run names none ("none": upstream's JavaScript only)
-  DEFAULT_SDK_PR: "none"
+  DEFAULT_SDK_PR: "23"
 
 defaults:
   run:
