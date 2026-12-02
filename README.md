@@ -10,12 +10,38 @@ with the features containers need that the stock kernel leaves out, and the reci
 | `unkernel-netfilter-tickfix` | Everything in `unkernel-net-tickfix`, plus netfilter: connection tracking, NAT, iptables (legacy) and nftables, bridge netfilter. No seccomp | 12.1 MB |
 | `unkernel-net`, `unkernel-netfilter` (release `v040e142`) | The earlier builds, **without the fix. Superseded: do not use them where memory can run out** | 11.6 / 12.1 MB |
 | `unkernel-stock-ad23026`, `unkernel-net-ad23026`, `unkernel-netfilter-ad23026` (release `vad23026`) | **Experimental**, for a newer unkernel: see [the section below](#experimental-kernels-for-a-newer-unkernel-upstream-commit-ad23026). They do not work with the SDK the other rows are for | 12.7 / 12.7 / 12.7 MB |
+| `unkernel-stock-ad23026-poll32`, `unkernel-net-ad23026-poll32`, `unkernel-netfilter-ad23026-poll32` (release `vad23026-poll32`) | **Experimental**, the same three builds with one change, and **superseding the `vad23026` files**: see [the section below](#experimental-the-ad23026-kernels-with-the-timer-poll-once-per-32-calls-poll32) | 12.7 / 12.7 / 12.7 MB |
 
 Download them from the [releases](../../releases) (the `-tickfix` files are in `v040e142-tickfix`), or as OCI artifacts from
 `ghcr.io/johnhenry/unkernel-kernels` (tags `stock-tickfix-040e142`, `net-tickfix-040e142`, `netfilter-tickfix-040e142`; one
 `application/wasm` layer whose digest is the file's sha256). Checksums are in [`SHA256SUMS`](SHA256SUMS).
 
+## Experimental: the ad23026 kernels with the timer poll once per 32 calls (`-poll32`)
+
+Release [`vad23026-poll32`](../../releases/tag/vad23026-poll32) and OCI tags `stock-ad23026-poll32`, `net-ad23026-poll32`, `netfilter-ad23026-poll32` hold the three kernels of the next
+section again, built from the same upstream commit (`ad2302694d52105f94d9ea5afeaf92ad22deca12`) with the same fragments and patches and **one more patch**:
+[`build-ad23026-poll32/patches/linux-poll/`](build-ad23026-poll32/patches/linux-poll) changes `KW_RESCHED_POLL` in `arch/wasm/kernel/irq.c` from 128 to 32, so that the kernel
+looks at its timer and host interrupts once per 32 calls of `cond_resched()` instead of once per 128 (the `-tickfix` builds of 040e142 polled once per 32).
+**They supersede the `vad23026` files** (`unkernel-{stock,net,netfilter}-ad23026.wasm`, OCI tags `stock-ad23026`, `net-ad23026`, `netfilter-ad23026`), which stay where they are, unchanged: those
+could leave a guest that is close to out of memory not answering. In one stress case (a guest with 256 MiB of memory, its page cache filled by reading the files of a Python image through a file
+system served by the host, then a process allocating 215 MiB), the host side reported the machine unhealthy after about 7 s in 3 of 128 attempts with the `vad23026` kernel (2 of 40, then 1 of 88) and in
+0 of 180 attempts with the `-poll32` kernel, on one machine, one series after the other. That is a small difference; that the poll rate is the cause is a hypothesis these numbers support and do not prove.
+The out-of-memory test of the 040e142 generation (five rounds per boot) also passed on them: 9 boots (5 stock, 2 `net`, 2 `netfilter`), 45 rounds, each ended with the offender killed and the machine answering.
+Everything else in the compatibility notes below applies to them unchanged. They are experimental.
+
+| File | What it is | Bytes | sha256 |
+|---|---|---|---|
+| `unkernel-stock-ad23026-poll32.wasm` | Upstream's kernel at that commit with the poll change only (`uname -r`: `7.3.4+`) | 12,691,515 | `a13b680c2a339995fe5d123131e55facb959e2e9e0b57610a0d62dd73338aa74` |
+| `unkernel-net-ad23026-poll32.wasm` | As `unkernel-net-ad23026.wasm`, with the poll change (`7.3.4-dib-net+`) | 12,661,303 | `b5467c963fb585ead6691ae3b00b0325b6c3c828c29617b2a17af4c2fe8d6dd5` |
+| `unkernel-netfilter-ad23026-poll32.wasm` | As `unkernel-netfilter-ad23026.wasm`, with the poll change (`7.3.4-dib-netfilter+`) | 12,683,125 | `b049a5dd79f95603c75430054005204f052fe57b82fa171a082e5788faae458c` |
+
+The recipe is [`build-ad23026-poll32/`](build-ad23026-poll32) (`build.sh stock`, `net`, `netfilter`; the output names carry `-poll32`), and the final configurations are in
+[`configs/ad23026-poll32/`](configs/ad23026-poll32) (identical to those of `configs/ad23026/`, plus the stock ones). Rebuilding the three over an existing tree gave the same sha256 each time (three builds of each).
+A build from an empty volume was not repeated for this release.
+
 ## Experimental: kernels for a newer unkernel (upstream commit ad23026)
+
+**Superseded by the `-poll32` builds above** (the files and tags of this section stay unchanged).
 
 Release [`vad23026`](../../releases/tag/vad23026) and OCI tags `stock-ad23026`, `net-ad23026`, `netfilter-ad23026` hold three **experimental**
 builds of upstream [`pithings/unkernel`](https://github.com/pithings/unkernel) at commit
