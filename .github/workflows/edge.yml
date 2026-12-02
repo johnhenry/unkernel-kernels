@@ -54,7 +54,7 @@ concurrency:
 env:
   UPSTREAM: pithings/unkernel
   # an upstream ref used when a run names none (empty: the head of upstream's default branch)
-  DEFAULT_UPSTREAM_REF: ""
+  DEFAULT_UPSTREAM_REF: "ad2302694d52105f94d9ea5afeaf92ad22deca12"
   # the upstream pull request merged into the SDK source when a run names none ("none": upstream's JavaScript only)
   DEFAULT_SDK_PR: "23"
 
