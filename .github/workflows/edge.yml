@@ -309,6 +309,7 @@ jobs:
       - name: Create or update the release named edge
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
           SDK_PR: ${{ needs.resolve.outputs.sdk_pr }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -352,6 +353,7 @@ jobs:
       - name: Open an issue, or comment on the open one for the same step
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -372,7 +374,7 @@ jobs:
           $notes}"
           body="$(sed 's/^          //' <<<"$body")"
           gh label create edge-build --color ededed --description "A failure of the scheduled Edge workflow" >/dev/null 2>&1 || true
-          n="$(gh issue list --state open --label edge-build --limit 100 --json number,title --jq "[.[] | select(.title == \"$title\")] | first | .number // empty")"
+          n="$(gh issue list --state open --label edge-build --limit 100 --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)] | first | .number // empty')"
           if [ -n "$n" ]; then
             gh issue comment "$n" --body "$body"
             echo "commented on #$n"
