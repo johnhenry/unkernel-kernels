@@ -7,6 +7,7 @@
 #     toolchain                 prerequisite check, then the patched wasm-ld (skipped when it is already there, e.g. restored from a cache)
 #     variant stock|net|netfilter
 #                               build one kernel (UP and SMP, bundled) and copy it to $OUT/unkernel-<variant>-<short>-edge.wasm
+#     sdk-source                the SDK source only: upstream plus SDK_PR (fails when the pull request does not merge)
 #     sdk                       build the SDK package (upstream's JavaScript at that commit, plus the pull request named by SDK_PR) into $OUT/unkernel-edge.tgz;
 #                               needs the stock bundle, so `variant stock` first
 #
@@ -167,10 +168,10 @@ variant() {
   log "DONE $V"
 }
 
-sdk() {
+# the SDK source: upstream at $PIN plus the pull request named by SDK_PR; done early, so that a pull request that no longer merges fails the run in minutes
+sdk_source() {
+  local D="$WORK/sdk"
   cd "$SRC"
-  local BUNDLE="$SRC/vendor/build/bundle/unkernel.wasm" D="$WORK/sdk"
-  [ -f "$BUNDLE" ] || { echo "no stock bundle $BUNDLE: build the stock variant first" >&2; exit 1; }
   rm -rf "$D"
   git worktree add -q --detach "$D" "$PIN"
   cd "$D"
@@ -192,6 +193,13 @@ sdk() {
     echo "files that differ from upstream $PIN outside js/ test/ docs README .agents web/ package.json:"
     git diff --name-only "$PIN" HEAD | grep -Ev '^(js/|test/|\.agents/|docs/|README\.md$|package\.json$|web/)' || echo "  (none)"
   fi
+}
+
+sdk() {
+  local BUNDLE="$SRC/vendor/build/bundle/unkernel.wasm" D="$WORK/sdk"
+  [ -f "$BUNDLE" ] || { echo "no stock bundle $BUNDLE: build the stock variant first" >&2; exit 1; }
+  [ -d "$D" ] || sdk_source
+  cd "$D"
   mkdir -p vendor/build/bundle && cp "$BUNDLE" vendor/build/bundle/unkernel.wasm
   # The guest GL renderer and the Vulkan translator need Emscripten and Rust: take the ones of the newest published unkernel package.
   log "guest GL renderer and Vulkan translator from the published package"
@@ -228,6 +236,7 @@ case "$STEP" in
   fetch) fetch ;;
   toolchain) toolchain ;;
   variant) variant "${2:?variant}" ;;
+  sdk-source) sdk_source ;;
   sdk) sdk ;;
   *) echo "unknown step $STEP" >&2; exit 2 ;;
 esac
