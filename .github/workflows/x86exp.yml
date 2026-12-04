@@ -357,7 +357,7 @@ jobs:
   publish-release:
     name: Publish the rolling x86exp pre-release
     needs: [resolve, publish-oci]
-    if: needs.resolve.outputs.publish == 'true' && needs.publish-oci.result == 'success'
+    if: always() && needs.resolve.outputs.publish == 'true' && needs.publish-oci.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
