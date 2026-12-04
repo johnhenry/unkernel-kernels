@@ -40,6 +40,7 @@ that no longer merges), its kernel is the stock build of the run, and its guest 
 The interface between a kernel and its SDK changes between upstream commits, and an edge kernel of one week may not boot with the SDK of another.
 
 **Pulling one.** Every kernel is an OCI artifact with one `application/wasm` layer; the annotation `org.opencontainers.image.revision` is the upstream commit.
+Edge kernels also carry `org.opencontainers.image.created` (the upstream commit's date, so a rebuild writes the same manifest), `io.github.johnhenry.unkernel-kernels.abi` (what the kernel's exported `kw_abi_version()` returns) and `io.github.johnhenry.unkernel-kernels.host-interface-sha256` (SHA-256 of its sorted imports, each `module\0name\0kind`, joined by newlines). A client can tell from the manifest alone whether a kernel matches its SDK; `edge.json` carries the same two values per kernel. `node recipe/kernel-abi.mjs <kernel.wasm>` prints them for any file.
 
 ```sh
 oras pull ghcr.io/johnhenry/unkernel-kernels:edge-net                  # rolling: the latest edge build of the net kernel (edge-stock, edge-netfilter likewise)
