@@ -1,0 +1,409 @@
+# x86exp: EXPERIMENTAL. Build the stock, net and netfilter kernels and the SDK package from the head of an upstream pull request that
+# adds a native x86-64 front end (pithings/unkernel pull request 100, a draft), check them, and measure an x86-64 static program run
+# natively on that kernel against the same program run through QEMU user-mode inside the guest.
+#
+#   workflow_dispatch   upstream pull request (default 100) and the pull request merged into the SDK source (default 23, "none" = none);
+#                       `publish` pushes rolling tags and a pre-release named x86exp (default branch only); `from_run` publishes the build
+#                       of an earlier, successful run of this workflow instead of building again.
+#   pull_request        a change to this workflow or to x86exp/ builds and checks the pull request's head; it never publishes.
+#
+# It reuses recipe/build.sh (the Edge recipe) unchanged: the upstream commit it builds is the head of the draft pull request, which
+# already contains the main branch of its day. Nothing here runs on a schedule.
+#
+# What is published (only from the default branch, by a manual run with publish = true, after the checks passed):
+#   ghcr.io/johnhenry/unkernel-kernels  x86exp-stock, x86exp-net, x86exp-netfilter (rolling) and <kind>-<short commit>-x86exp (immutable)
+#   the release named x86exp (a pre-release, never the latest release): unkernel-x86exp.tgz (the SDK package built in the same run), x86exp.json, SHA256SUMS
+# Nothing else is written. These are NOT the edge tags and not a pinned release.
+name: x86exp
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_pr:
+        description: Upstream pull request whose head is built
+        type: string
+        default: "100"
+      sdk_pr:
+        description: Upstream pull request merged into the SDK source ("none" = upstream's JavaScript only)
+        type: string
+        default: "23"
+      publish:
+        description: Publish the x86exp tags and pre-release (default branch only)
+        type: boolean
+        default: false
+      from_run:
+        description: Publish the build of this earlier successful run (its id) instead of building again; needs publish
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - ".github/workflows/x86exp.yml"
+      - "x86exp/**"
+
+permissions: {}
+
+concurrency:
+  group: x86exp-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UPSTREAM: pithings/unkernel
+  # the pinned Debian packages the checks use (pool files; each is verified by its sha256)
+  DEB_POOL: https://deb.debian.org/debian/pool/main
+  BUSYBOX_DEB: b/busybox/busybox-static_1.37.0-6+b10_amd64.deb
+  BUSYBOX_SHA: 70bc72272e4bd964482eda7414864ba307c0aabc703977d7c5a37f140e710d00
+  QEMU_DEB: q/qemu/qemu-user-static_7.2+dfsg-7+deb12u18+b3_arm64.deb
+  QEMU_SHA: e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b
+  LIBC_DEB: g/glibc/libc6_2.41-12+deb13u5_amd64.deb
+  LIBC_SHA: b59b0625cd1a791375d40dab23a4d5d3d0641e3d0a773501becdc3725b7f99cf
+  DASH_DEB: d/dash/dash_0.5.12-12_amd64.deb
+  DASH_SHA: a8902cb6d8650134764a25fb80aec8589d858ef71ece1680a62e84816c37bb04
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    name: Resolve the upstream commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.r.outputs.commit }}
+      short: ${{ steps.r.outputs.short }}
+      sdk_pr: ${{ steps.r.outputs.sdk_pr }}
+      publish: ${{ steps.r.outputs.publish }}
+      reuse: ${{ steps.r.outputs.reuse }}
+      from_run: ${{ steps.r.outputs.from_run }}
+    steps:
+      - name: Resolve the pull request head
+        id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_PR: ${{ inputs.upstream_pr }}
+          IN_SDK_PR: ${{ inputs.sdk_pr }}
+          IN_PUBLISH: ${{ inputs.publish }}
+          IN_FROM_RUN: ${{ inputs.from_run }}
+        run: |
+          set -euo pipefail
+          pr="${IN_PR:-100}"
+          [[ "$pr" =~ ^[0-9]+$ ]] || { echo "::error::upstream_pr must be a number"; exit 1; }
+          sdk_pr="${IN_SDK_PR:-23}"; [ "$sdk_pr" != none ] || sdk_pr=""
+          [ -z "$sdk_pr" ] || [[ "$sdk_pr" =~ ^[0-9]+$ ]] || { echo "::error::sdk_pr must be a number or none"; exit 1; }
+          from_run="${IN_FROM_RUN:-}"
+          [ -z "$from_run" ] || [[ "$from_run" =~ ^[0-9]+$ ]] || { echo "::error::from_run must be a run id"; exit 1; }
+          publish=false
+          [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || publish="${IN_PUBLISH:-false}"
+          if [ "$publish" = true ] && [ "$GITHUB_REF" != "refs/heads/${{ github.event.repository.default_branch }}" ]; then
+            echo "::warning::publishing is only done from the default branch; this run ($GITHUB_REF) will build and check only"
+            publish=false
+          fi
+          reuse=false
+          if [ -n "$from_run" ]; then
+            [ "$publish" = true ] || { echo "::error::from_run needs publish"; exit 1; }
+            reuse=true
+          fi
+          info="$(gh api "repos/$UPSTREAM/pulls/$pr")"
+          commit="$(jq -r .head.sha <<<"$info")"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve the head of pull request $pr"; exit 1; }
+          cdate="$(gh api "repos/$UPSTREAM/commits/$commit" --jq .commit.committer.date)"
+          {
+            echo "commit=$commit"; echo "short=${commit:0:7}"; echo "sdk_pr=$sdk_pr"; echo "publish=$publish"; echo "reuse=$reuse"; echo "from_run=$from_run"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Upstream pull request $pr"
+            echo "- $(jq -r .title <<<"$info")"
+            echo "- state: $(jq -r .state <<<"$info"), draft: $(jq -r .draft <<<"$info"), mergeable: $(jq -r .mergeable <<<"$info") ($(jq -r .mergeable_state <<<"$info")), base: $(jq -r .base.ref <<<"$info")"
+            echo "- head [\`${commit:0:12}\`](https://github.com/$UPSTREAM/commit/$commit), committed $cdate"
+            echo "- SDK source: upstream at that commit plus pull request ${sdk_pr:-none}; publish: $publish; reuse an earlier build: ${from_run:-no}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build the kernels and the SDK package
+    needs: resolve
+    if: needs.resolve.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    permissions:
+      contents: read
+    env:
+      UPSTREAM_COMMIT: ${{ needs.resolve.outputs.commit }}
+      SDK_PR: ${{ needs.resolve.outputs.sdk_pr }}
+      WORK: ${{ github.workspace }}/work
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Disk before the build
+        run: |
+          df -h /
+          { echo "### Disk"; echo '```'; echo "before the build:"; df -h /; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          avail="$(df --output=avail -BG / | tail -1 | tr -dc 0-9)"
+          [ "$avail" -ge 30 ] || { echo "::error::only ${avail} GB free on the runner; the build needs about 30 GB"; exit 1; }
+
+      - name: Install clang 22 and the host tools
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Fetch upstream
+        run: recipe/build.sh fetch
+      - name: Check that the SDK source (upstream plus the pull request) merges
+        run: recipe/build.sh sdk-source
+
+      - name: Cache key of the patched linker
+        id: keys
+        run: echo "llvm=$(sed -n 's/^LLVM_COMMIT=//p' "$WORK/unkernel/kernel/build.sh")" >> "$GITHUB_OUTPUT"
+      # the same cache as the Edge workflow's (same key): the patched wasm-ld does not depend on the x86 front end
+      - name: Restore the patched linker
+        id: tc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            work/unkernel/vendor/build/lld22/bin/lld
+            work/unkernel/vendor/toolchain/bin
+          key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('work/unkernel/kernel/patches/llvm/**') }}
+      - name: Prerequisites and the patched linker
+        run: recipe/build.sh toolchain
+      - name: Save the patched linker
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            work/unkernel/vendor/build/lld22/bin/lld
+            work/unkernel/vendor/toolchain/bin
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+
+      - name: Build the stock kernel
+        run: recipe/build.sh variant stock
+      - name: Build the net kernel
+        run: recipe/build.sh variant net
+      - name: Build the netfilter kernel
+        run: recipe/build.sh variant netfilter
+      - name: Build the SDK package
+        run: recipe/build.sh sdk
+
+      - name: Sizes and disk
+        run: |
+          echo "$UPSTREAM_COMMIT" > out/upstream-commit.txt
+          ls -l out
+          { echo "### Build outputs"; echo '```'; (cd out && sha256sum unkernel-*-edge.wasm unkernel-edge.tgz && ls -l unkernel-*-edge.wasm unkernel-edge.tgz); echo "disk at the end:"; df -h /; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: x86exp-build
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  oom:
+    name: Edge checks (boot and out-of-memory rounds)
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x86exp-build
+          path: out
+      - name: Install the SDK package built in the build job
+        working-directory: tests
+        run: npm install --no-save --no-audit --no-fund ../out/unkernel-edge.tgz
+      - name: Run the Edge checks (the same script as the Edge workflow)
+        working-directory: tests
+        run: node edge-check.mjs --kernels ../out --report ../edge-check-report.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: x86exp-edge-check-report
+          path: edge-check-report.json
+          if-no-files-found: ignore
+
+  x86:
+    name: x86-64 on the kernels, native against QEMU user-mode
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x86exp-build
+          path: out
+      - name: Fetch and verify the pinned Debian packages, make the fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p debs fixtures root
+          for spec in "$BUSYBOX_DEB $BUSYBOX_SHA" "$QEMU_DEB $QEMU_SHA" "$LIBC_DEB $LIBC_SHA" "$DASH_DEB $DASH_SHA"; do
+            set -- $spec
+            curl -fsSL --retry 3 -o "debs/$(basename "$1")" "$DEB_POOL/$1"
+            echo "$2  debs/$(basename "$1")" | sha256sum -c -
+          done
+          # the x86-64 static busybox, and the aarch64 static qemu-x86_64 (what runs x86-64 programs in the guest today)
+          dpkg-deb -x "debs/$(basename "$BUSYBOX_DEB")" root-busybox
+          cp root-busybox/usr/bin/busybox fixtures/busybox-amd64 || cp root-busybox/bin/busybox fixtures/busybox-amd64
+          dpkg-deb -x "debs/$(basename "$QEMU_DEB")" root-qemu
+          cp root-qemu/usr/bin/qemu-x86_64-static fixtures/qemu-x86_64-static
+          file fixtures/busybox-amd64 fixtures/qemu-x86_64-static | tee -a "$GITHUB_STEP_SUMMARY"
+          # a small glibc root with dash, for a dynamically linked x86-64 program
+          dpkg-deb -x "debs/$(basename "$LIBC_DEB")" root
+          dpkg-deb -x "debs/$(basename "$DASH_DEB")" root
+          [ -e root/bin ] || ln -s usr/bin root/bin
+          [ -e root/lib ] || ln -s usr/lib root/lib
+          [ -e root/lib64 ] || ln -s usr/lib64 root/lib64
+          rm -rf root/usr/share root/usr/lib/x86_64-linux-gnu/gconv root/usr/lib/x86_64-linux-gnu/audit root/etc root/var
+          mkdir -p root/proc root/dev root/tmp
+          tar --owner=0 --group=0 -C root -cf fixtures/x86root.tar .
+          ls -l fixtures
+          ls root/usr/bin/dash root/usr/lib64 root/lib64/ 2>&1 | head
+      - name: Install the SDK package built in the build job
+        working-directory: x86exp
+        run: npm install --no-save --no-audit --no-fund ../out/unkernel-edge.tgz
+      - name: Run the x86-64 checks
+        working-directory: x86exp
+        run: node check.mjs --kernels ../out --fixtures ../fixtures --report ../x86exp-report.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: x86exp-report
+          path: x86exp-report.json
+          if-no-files-found: ignore
+
+  publish-oci:
+    name: Publish the OCI tags
+    needs: [resolve, build, oom, x86]
+    if: always() && needs.resolve.outputs.publish == 'true' && (needs.resolve.outputs.reuse == 'true' || (needs.build.result == 'success' && needs.oom.result == 'success' && needs.x86.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: The run whose build is published must have succeeded
+        if: needs.resolve.outputs.reuse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.resolve.outputs.from_run }}
+        run: |
+          set -euo pipefail
+          r="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '[.name,.conclusion,.head_sha]|@tsv')"
+          echo "$r"
+          [ "$(cut -f1 <<<"$r")" = x86exp ] && [ "$(cut -f2 <<<"$r")" = success ] || { echo "::error::run $RUN is not a successful run of this workflow"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x86exp-build
+          path: out
+          run-id: ${{ needs.resolve.outputs.reuse == 'true' && needs.resolve.outputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Name the files for this build and push x86exp-stock, x86exp-net, x86exp-netfilter and the immutable tags
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.resolve.outputs.reuse == 'true' && needs.resolve.outputs.from_run || github.run_id }}
+          RESULT: ${{ github.workspace }}/oci-result.json
+        run: |
+          set -euo pipefail
+          export UPSTREAM_COMMIT="$(cat out/upstream-commit.txt)"
+          [[ "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          export RECIPE_TREE="x86exp-$(git ls-tree HEAD recipe x86exp .github/workflows/x86exp.yml | sha1sum | cut -c1-12)"
+          (cd out && for f in unkernel-*-edge.wasm; do mv "$f" "${f%-edge.wasm}-x86exp.wasm"; done; mv unkernel-edge.tgz unkernel-x86exp.tgz; sha256sum unkernel-*-x86exp.wasm unkernel-x86exp.tgz)
+          node x86exp/push-oci.mjs out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: x86exp-oci-result
+          path: oci-result.json
+
+  publish-release:
+    name: Publish the rolling x86exp pre-release
+    needs: [resolve, publish-oci]
+    if: needs.resolve.outputs.publish == 'true' && needs.publish-oci.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x86exp-build
+          path: out
+          run-id: ${{ needs.resolve.outputs.reuse == 'true' && needs.resolve.outputs.from_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x86exp-oci-result
+          path: result
+      - name: Create or update the pre-release named x86exp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SDK_PR: ${{ needs.resolve.outputs.sdk_pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.resolve.outputs.reuse == 'true' && needs.resolve.outputs.from_run || github.run_id }}
+        run: |
+          set -euo pipefail
+          TAG=x86exp   # the only release this job touches
+          COMMIT="$(cat out/upstream-commit.txt)"
+          mkdir -p rel
+          cp out/unkernel-edge.tgz rel/unkernel-x86exp.tgz
+          jq -n --arg commit "$COMMIT" --arg run "$RUN_URL" --arg pr "$SDK_PR" \
+            --slurpfile oci result/oci-result.json --arg sdksha "$(sha256sum rel/unkernel-x86exp.tgz | cut -d' ' -f1)" --arg sdksize "$(stat -c %s rel/unkernel-x86exp.tgz)" \
+            '{experimental: true, upstreamPullRequest: 100, upstream: $commit, run: $run, sdk: {asset: "unkernel-x86exp.tgz", sha256: $sdksha, bytes: ($sdksize|tonumber), mergedUpstreamPullRequest: $pr},
+              repository: $oci[0].repository, kernels: $oci[0].kernels}' > rel/x86exp.json
+          (cd rel && sha256sum unkernel-x86exp.tgz x86exp.json > SHA256SUMS)
+          cat > notes.md <<EOF
+          EXPERIMENTAL. Rolling build, replaced by every published x86exp run. Built from the head of upstream's draft pull request 100 (a native x86-64 front end for the emulator), commit [\`${COMMIT:0:12}\`](https://github.com/$UPSTREAM/commit/$COMMIT), by [this run]($RUN_URL).
+
+          \`unkernel-x86exp.tgz\` is the SDK package built in the same run as the kernels \`x86exp-stock\`, \`x86exp-net\` and \`x86exp-netfilter\` of \`ghcr.io/${GITHUB_REPOSITORY,,}\`; the kernels work only with it. \`x86exp.json\` lists the kernels' sizes, checksums and manifests.
+
+          The pull request is a draft and unreviewed upstream. These builds are untested beyond the checks of that run (boot, the Edge checks, an x86-64 busybox and a glibc shell) and are unsupported. They are not the edge build and not a pinned release.
+          EOF
+          sed -i 's/^          //' notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease --latest=false --title "x86exp (experimental)" --notes-file notes.md
+            gh release upload "$TAG" rel/unkernel-x86exp.tgz rel/x86exp.json rel/SHA256SUMS --clobber
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh release create "$TAG" rel/unkernel-x86exp.tgz rel/x86exp.json rel/SHA256SUMS --target "$GITHUB_SHA" --prerelease --latest=false --title "x86exp (experimental)" --notes-file notes.md
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,assets --jq '{tagName,isPrerelease,assets:[.assets[]|{name,size}]}'

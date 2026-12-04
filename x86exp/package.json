@@ -1,0 +1,7 @@
+{
+  "name": "x86exp-check",
+  "private": true,
+  "type": "module",
+  "description": "Checks of the x86exp workflow; the SDK package built in the same run is installed here from its tarball",
+  "engines": { "node": ">=24" }
+}
