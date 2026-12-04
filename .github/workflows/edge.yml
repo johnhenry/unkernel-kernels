@@ -71,6 +71,7 @@ jobs:
       contents: read
     outputs:
       commit: ${{ steps.r.outputs.commit }}
+      committed: ${{ steps.r.outputs.committed }}
       short: ${{ steps.r.outputs.short }}
       recipe: ${{ steps.r.outputs.recipe }}
       skip: ${{ steps.r.outputs.skip }}
@@ -94,6 +95,7 @@ jobs:
           [ -n "$ref" ] || ref="$(gh api "repos/$UPSTREAM" --jq .default_branch)"
           commit="$(gh api "repos/$UPSTREAM/commits/$ref" --jq .sha)"
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve upstream ref '$ref'"; exit 1; }
+          committed="$(gh api "repos/$UPSTREAM/commits/$commit" --jq .commit.committer.date)"
           # what the recipe is: the tree entries of the files that decide the build
           recipe="$(git ls-tree HEAD recipe tests .github/workflows/edge.yml | sha1sum | cut -c1-12)"
           sdk_pr="${IN_SDK_PR:-$DEFAULT_SDK_PR}"; [ "$sdk_pr" != none ] || sdk_pr=""
@@ -118,7 +120,7 @@ jobs:
           skip=false
           if [ "$have_commit" = "$commit" ] && [ "$have_recipe" = "$recipe" ] && [ "${IN_FORCE:-false}" != true ]; then skip=true; fi
           {
-            echo "commit=$commit"; echo "short=${commit:0:7}"; echo "recipe=$recipe"; echo "skip=$skip"; echo "publish=$publish"; echo "sdk_pr=$sdk_pr"
+            echo "commit=$commit"; echo "committed=$committed"; echo "short=${commit:0:7}"; echo "recipe=$recipe"; echo "skip=$skip"; echo "publish=$publish"; echo "sdk_pr=$sdk_pr"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Upstream"
@@ -280,6 +282,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_ACTOR: ${{ github.actor }}
           UPSTREAM_COMMIT: ${{ needs.resolve.outputs.commit }}
+          UPSTREAM_COMMIT_DATE: ${{ needs.resolve.outputs.committed }}
           RECIPE_TREE: ${{ needs.resolve.outputs.recipe }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULT: ${{ github.workspace }}/oci-result.json
