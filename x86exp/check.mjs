@@ -90,26 +90,26 @@ async function checksFor(kind, file) {
     K.guest = short(info.out, 400);
     const armBB = (info.out.split("\n")[1] ?? "").trim() || "busybox";
     check("the guest's /tmp is writable", /tmp-ok/.test(info.out), info.out + info.err);
-    const up1 = await put(vm, "/tmp/bb", readFileSync(join(fx, "busybox-amd64")), "755");
+    const up1 = await put(vm, "/tmp/busybox", readFileSync(join(fx, "busybox-amd64")), "755");
     const up2 = await put(vm, "/tmp/qemu-x86_64", readFileSync(join(fx, "qemu-x86_64-static")), "755");
     check("the x86-64 busybox and the aarch64 qemu-x86_64 were copied into the guest", up1 && up2);
     if (!up1) return;
 
-    const u = await run(vm, "echo \"$(uname -m) $(/tmp/bb uname -m)\"");
+    const u = await run(vm, "echo \"$(uname -m) $(/tmp/busybox uname -m)\"");
     check("an x86-64 program runs by path, with no binfmt_misc entry (uname -m: guest, then x86-64 busybox)", u.out.trim() === "aarch64 x86_64", `${u.out} ${u.err} code=${u.code} signal=${u.signal}`);
     const bin = await run(vm, "cat /proc/sys/fs/binfmt_misc/status 2>&1; ls /proc/sys/fs/binfmt_misc 2>&1 | tr '\\n' ' '");
     K.notes.push(`binfmt_misc: ${short(bin.out)}`);
-    const e = await run(vm, "/tmp/bb sh -c 'echo hello-from-x86; exit 7'");
+    const e = await run(vm, "/tmp/busybox sh -c 'echo hello-from-x86; exit 7'");
     check("output and exit status of an x86-64 program", e.out.trim() === "hello-from-x86" && e.code === 7, `${e.out} code=${e.code} ${e.err}`);
-    const h = await run(vm, "/tmp/bb sha256sum", { input: "hello" });
+    const h = await run(vm, "/tmp/busybox sha256sum", { input: "hello" });
     check("an x86-64 program reads stdin (sha256sum of \"hello\")", h.out.startsWith("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"), h.out + h.err);
-    const f = await run(vm, "/tmp/bb sh -c '/tmp/bb echo child-ok; /tmp/bb sh -c \"exit 3\"; echo status=$?; (/tmp/bb echo sub) | /tmp/bb cat'");
+    const f = await run(vm, "/tmp/busybox sh -c '/tmp/busybox echo child-ok; /tmp/busybox sh -c \"exit 3\"; echo status=$?; (/tmp/busybox echo sub) | /tmp/busybox cat'");
     check("an x86-64 program forks and execs x86-64 programs, with a pipe between two of them", /child-ok\nstatus=3\nsub/.test(f.out), `${f.out} ${f.err}`);
-    const x = await run(vm, "echo arm64-first | /tmp/bb cat | tr a-z A-Z");
+    const x = await run(vm, "echo arm64-first | /tmp/busybox cat | tr a-z A-Z");
     check("arm64 and x86-64 programs in one pipeline (arm64 echo, x86-64 cat, arm64 tr)", x.out.trim() === "ARM64-FIRST", `${x.out} ${x.err}`);
-    const cpu = await run(vm, "/tmp/bb head -n 12 /proc/cpuinfo");
+    const cpu = await run(vm, "/tmp/busybox head -n 12 /proc/cpuinfo");
     K.notes.push(`/proc/cpuinfo as an x86-64 task sees it: ${short(cpu.out, 400)}`);
-    const q = await run(vm, "/tmp/qemu-x86_64 /tmp/bb uname -m");
+    const q = await run(vm, "/tmp/qemu-x86_64 /tmp/busybox uname -m");
     check("QEMU user-mode (aarch64 static qemu-x86_64, run explicitly) runs the same x86-64 busybox", q.out.trim() === "x86_64", `${q.out} ${q.err} code=${q.code}`);
 
     // a dynamically linked x86-64 program (glibc) in a chroot
@@ -133,8 +133,8 @@ async function checksFor(kind, file) {
     if (kind === "stock") {
       for (const [id, desc, fn] of WORKLOADS) {
         const T = (K.timings[id] = { desc });
-        T.native = await timeOne(vm, "/tmp/bb", id, fn, REPS);
-        T.qemu = await timeOne(vm, "/tmp/qemu-x86_64 /tmp/bb", id, fn, QREPS, 60000);
+        T.native = await timeOne(vm, "/tmp/busybox", id, fn, REPS);
+        T.qemu = await timeOne(vm, "/tmp/qemu-x86_64 /tmp/busybox", id, fn, QREPS, 60000);
         T.arm64 = await timeOne(vm, `${armBB}`, id, fn, REPS);
         const same = T.native.out !== null && T.native.out === T.qemu.out;
         T.sameOutputNativeAndQemu = same;
@@ -142,7 +142,7 @@ async function checksFor(kind, file) {
         say(`- ${id}: native x86 ${r(T.native)}, QEMU ${r(T.qemu)}, guest arm64 busybox ${r(T.arm64)}; same output native and QEMU: ${same}${T.native.failed.length ? `; native failures: ${JSON.stringify(T.native.failed)}` : ""}${T.qemu.failed.length ? `; QEMU failures: ${JSON.stringify(T.qemu.failed)}` : ""}`);
       }
     } else {
-      const T = await timeOne(vm, "/tmp/bb", "shloop", WORKLOADS[1][2], 1);
+      const T = await timeOne(vm, "/tmp/busybox", "shloop", WORKLOADS[1][2], 1);
       K.timings.shloop = { desc: WORKLOADS[1][1], native: T };
     }
     const dm = await run(vm, "dmesg 2>/dev/null | grep -i -E 'bug|warn|oops|panic|bad page|x86|kwemu|segfault|unhandled|Call trace' | tail -n 25");
@@ -165,9 +165,9 @@ async function oomX86(file) {
   try { vm = await createKernel({ kernel: new Uint8Array(readFileSync(file)), memoryMiB: 128, worker: true }); } catch (e) { say(`boot failed: ${short(e?.message ?? e)}`); return; }
   const rounds = [];
   try {
-    if (!(await put(vm, "/tmp/bb", readFileSync(join(fx, "busybox-amd64")), "755"))) { say("could not copy the busybox"); return; }
+    if (!(await put(vm, "/tmp/busybox", readFileSync(join(fx, "busybox-amd64")), "755"))) { say("could not copy the busybox"); return; }
     for (let i = 1; i <= OOM_ROUNDS; i++) {
-      const r = await run(vm, `/tmp/bb sh -c 'x=$(head -c 200000000 /dev/zero | /tmp/bb tr "\\0" a); echo done=\${#x}'`, { timeoutMs: 180000 });
+      const r = await run(vm, `/tmp/busybox sh -c 'x=$(head -c 200000000 /dev/zero | /tmp/busybox tr "\\0" a); echo done=\${#x}'`, { timeoutMs: 180000 });
       const alive = await run(vm, "echo alive", { timeoutMs: 60000 });
       const killed = r.code === 137 || r.signal === 9;
       rounds.push({ round: i, code: r.code, signal: r.signal, finished: /done=/.test(r.out), killed, alive: alive.out.trim() === "alive", ms: r.ms, err: short(r.err, 120) });
