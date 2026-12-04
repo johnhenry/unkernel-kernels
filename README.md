@@ -54,6 +54,34 @@ listed in `SHA256SUMS`, and nothing is signed. The workflow writes no release or
 **The recipe.** [`recipe/`](recipe) builds any upstream commit (`UPSTREAM_COMMIT=<hash> recipe/build.sh fetch|toolchain|variant <kind>|sdk`) with the same fragments and patches as
 [`build-ad23026-poll32/`](build-ad23026-poll32), which stays as the record of that release. A patch that no longer applies stops the build and the error names it.
 
+## Experimental: x86-64 programs on the kernel (`x86exp`)
+
+Upstream has an open, unreviewed draft pull request (number 100) that adds a native x86-64 front end to the emulator: one kernel that runs arm64 and x86-64 programs side by side,
+chosen per program from the ELF header, with no QEMU registration. The [x86exp workflow](.github/workflows/x86exp.yml) builds the stock, net and netfilter kernels and an SDK package
+from the head of that pull request (with upstream pull request 23 merged into the SDK source, as for the edge build) with the unchanged [`recipe/`](recipe), on GitHub's hosted
+runners, and then runs two jobs: the [edge checks](tests/edge-check.mjs), and [`x86exp/check.mjs`](x86exp/check.mjs), which runs an x86-64 static busybox and a dynamically linked
+glibc shell and times the same commands natively on the kernel, through an aarch64 static `qemu-x86_64` run inside the guest, and with the guest's own arm64 busybox. The Debian
+packages it uses are pinned by sha256 in the workflow. It never runs on a schedule, and a pull request run publishes nothing.
+
+Measured by [run 47322225802](../../actions/runs/47322225802) (a hosted 4-CPU runner; the build took 30 minutes with the cached linker; the stock kernel is 13,847,529 bytes, against 12,781,837 for the edge build of upstream's head
+at commit 2a585ee, built by the same recipe; medians of 3 runs natively and 2 through QEMU):
+
+| command in the guest | native x86-64 | QEMU user-mode | guest's own arm64 busybox |
+|---|---|---|---|
+| 50 starts of `busybox true` | 0.07 s | 15.3 s | 0.03 s |
+| shell counts to 30000 | 2.13 s | 9.66 s | 1.16 s |
+| sha256sum of 4 MiB | 0.35 s | 1.11 s | 0.17 s |
+| gzip of 1.3 MB of text, then sha256sum | 3.43 s | 3.47 s | 1.44 s |
+| sort -rn of 50000 numbers, then sha256sum | 2.01 s | 6.77 s | 2.08 s |
+| dash (glibc, dynamic) counts to 20000 in a chroot | 1.66 s | 6.72 s | not run |
+
+Every native output equalled the QEMU output. The three kernels boot and pass the edge checks (including 5 out-of-memory rounds per boot), and an x86-64 offender is killed
+by the out-of-memory killer with the machine still answering (3 of 3 rounds). One run on one runner, no other workloads; JIT warm-up, host noise and the choice of programs
+all matter. Not tested: Python, Node, other x86-64 distributions' roots, i386, a browser.
+
+The builds are published, when a run is asked to, only as the rolling tags `x86exp-stock`, `x86exp-net` and `x86exp-netfilter` (and `<kind>-<short commit>-x86exp`) and the
+pre-release `x86exp`, never as `edge`, a pinned release or the latest release. They work only with the SDK package of the same run (`unkernel-x86exp.tgz`).
+
 ## Experimental: the ad23026 kernels with the timer poll once per 32 calls (`-poll32`)
 
 Release [`vad23026-poll32`](../../releases/tag/vad23026-poll32) and OCI tags `stock-ad23026-poll32`, `net-ad23026-poll32`, `netfilter-ad23026-poll32` hold the three kernels of the next
