@@ -100,7 +100,7 @@ and the sha256 of every patch file. In short:
 
 | File | What it is | Bytes | sha256 |
 |---|---|---|---|
-| `unkernel-cgdev-ad23026-poll32-r2.wasm` | cgroup device controller build with r2 | 12,728,430 | `9c1db7e311c7bc1078b5f4c0daa5f9d6695a0af3ec619247531c6d9023bf6730` |
+| `unkernel-cgdev-ad23026-poll32-r2.wasm` | Stock plus bpf(2) for cgroup device programs only (`CONFIG_BPF_CGDEV_ONLY`; no maps, no other program types), with r2 (`7.3.4+`) | 12,728,430 | `9c1db7e311c7bc1078b5f4c0daa5f9d6695a0af3ec619247531c6d9023bf6730` |
 | `unkernel-net-ad23026-poll32-r2.wasm` | As `unkernel-net-ad23026-poll32.wasm`, with r2 (`7.3.4-dib-net+`) | 12,696,665 | `685656bbc87f39d0dacaeba9d59f5dfb74977de3538b9cf0a06e4390e5bb5331` |
 | `unkernel-netfilter-ad23026-poll32-r2.wasm` | As `unkernel-netfilter-ad23026-poll32.wasm`, with r2 (`7.3.4-dib-netfilter+`) | 12,717,251 | `7bd43b45e4a53697480aab4a197e8dc70cac7ff55989c34b1e8f5dc3a8afecbb` |
 
