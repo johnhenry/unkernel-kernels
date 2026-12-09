@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dib <dib@localhost>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] sdk: worker mode skips a frame whose pixels did not change
+
+The worker sent a frame whenever the kernel ran since the last one (its
+idle, yield and switch counters moved), which says the picture MAY have
+changed. A program that holds /dev/fb0 mapped and draws nothing (an X
+server waiting for input) keeps the kernel running, so the worker copied
+and published the whole frame buffer at every request of the owner (up
+to its animation-frame rate), and the owner copied and converted each to
+RGBA, for the same picture.
+
+Now the worker compares the frame with the last one it sent
+(samePicture() in display.ts: every 32-bit pixel, eight words per test,
+stopping at the first difference) and skips one that is equal:
+- shared transport: against the last published slot of the triple
+  buffer (the worker does not write that slot again until it is its back
+  slot); nothing is published, FRAME_WANT is cleared, and the owner asks
+  again at its next request;
+- messages: against a copy of the last frame sent kept in the worker; the
+  credit is answered "unchanged" (data null), as a fresh request already
+  could be.
+So frameSeq counts frames with new pixels. A one-pixel change is sent. A
+mode change (attach, detach, a new size) always sends.
+
+Cost: 0.16 ms for an unchanged 640x480 frame on Node 26 (about three
+times its copy), at most once per owner request and only while the
+kernel ran.
+---
+ js/core/display.ts       | 38 ++++++++++++++++++++++++++++++++++++++
+ js/core/worker-serve.ts  | 16 ++++++++++++++--
+ js/core/worker-shared.ts | 30 +++++++++++++++++++++++++++---
+ 3 files changed, 79 insertions(+), 5 deletions(-)
+
+diff --git a/js/core/display.ts b/js/core/display.ts
+index ddf2c4b..52370ee 100644
+--- a/js/core/display.ts
++++ b/js/core/display.ts
+@@ -295,6 +295,44 @@ export function xrgbToRgba(src: Uint8Array, width: number, height: number, out?:
+ 	return data;
+ }
+ 
++/**
++ * Whether `px`, a frame of `mode` as the source holds it (rows of
++ * `mode.stride` bytes), has exactly the pixels of `packed`, a frame as
++ * worker mode sends it (rows of `width * 4` bytes): every 32-bit pixel
++ * compared, the padding byte too, stopping at the first difference. The
++ * worker uses it to skip a frame whose pixels did not change. Rows start
++ * 4-byte aligned (see readRGBA()); a view that is not falls back to bytes.
++ * An unchanged 640x480 frame (the whole picture compared) took 0.16 ms on
++ * Node 26 (Apple M-series), about three times its copy; a change stops it
++ * early.
++ */
++export function samePicture(px: Uint8Array, mode: DisplayMode, packed: Uint8Array): boolean {
++	const row = mode.width * 4, n = row * mode.height;
++	if (packed.length < n || px.length < mode.stride * (mode.height - 1) + row) return false;
++	if (mode.stride === row) return sameBytes(px.subarray(0, n), packed.subarray(0, n));
++	for (let y = 0; y < mode.height; y++)
++		if (!sameBytes(px.subarray(y * mode.stride, y * mode.stride + row), packed.subarray(y * row, (y + 1) * row))) return false;
++	return true;
++}
++
++/** Equal-length views: 32 bits at a time where both are aligned, else byte by byte. */
++function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
++	const n = a.length;
++	if (n !== b.length) return false;
++	if (n % 4 === 0 && a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
++		const x = new Int32Array(a.buffer, a.byteOffset, n >> 2), y = new Int32Array(b.buffer, b.byteOffset, n >> 2);
++		// Eight words per test (about 1.7 times as fast as one per test on V8).
++		const m = x.length & ~7;
++		let i = 0;
++		for (; i < m; i += 8)
++			if ((x[i]! ^ y[i]!) | (x[i + 1]! ^ y[i + 1]!) | (x[i + 2]! ^ y[i + 2]!) | (x[i + 3]! ^ y[i + 3]!) | (x[i + 4]! ^ y[i + 4]!) | (x[i + 5]! ^ y[i + 5]!) | (x[i + 6]! ^ y[i + 6]!) | (x[i + 7]! ^ y[i + 7]!)) return false;
++		for (; i < x.length; i++) if (x[i] !== y[i]) return false;
++		return true;
++	}
++	for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
++	return true;
++}
++
+ /** A frame as a binary PPM (P6) image. */
+ export function frameToPpm(frame: DisplayFrame): Uint8Array {
+ 	const header = new TextEncoder().encode(`P6\n${frame.width} ${frame.height}\n255\n`);
+diff --git a/js/core/worker-serve.ts b/js/core/worker-serve.ts
+index 97cec97..15b00ff 100644
+--- a/js/core/worker-serve.ts
++++ b/js/core/worker-serve.ts
+@@ -15,7 +15,10 @@
+ // suspended (idle or at a yield), and every return to the event loop
+ // counts an idle or a yield, so the frame cannot have changed while
+ // idles + yields stayed the same. While credits wait, a FRAME_POLL_MS timer
+-// checks again (it fires at the kernel's next yield). PCM chunks are posted
++// checks again (it fires at the kernel's next yield). A frame whose pixels
++// equal the last one sent is not sent (samePicture(), against a copy kept
++// here): the credit is answered with "unchanged" (data null) and the owner
++// asks again, so frameSeq counts frames with new pixels. PCM chunks are posted
+ // at once, from inside the import (transferred); the kernel's question
+ // (frames queued at the sink) is answered from the owner's latest report.
+ //
+@@ -34,7 +37,7 @@ import { CowDisk, type BlockDevice } from "./block.ts";
+ import { OpfsDisk } from "./opfs-disk.ts";
+ import { BootError } from "./load.ts";
+ import { RemoteTunnel } from "./net-tunnel.ts";
+-import type { DisplayMode, DisplaySize } from "./display.ts";
++import { samePicture, type DisplayMode, type DisplaySize } from "./display.ts";
+ import type { SoundChunk, SoundSink, SoundSource } from "./sound.ts";
+ import { SoundRingWriter } from "./sound-ring.ts";
+ import { SoundInQueue, SoundInRingReader } from "./sound-in-ring.ts";
+@@ -374,6 +377,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
+ 	let spare: ArrayBuffer | undefined;
+ 	/** idles + yields and the display's attach count when the last frame was sent. */
+ 	let sentRan = -1, sentGen = -1;
++	/** The pixels of the last frame sent (packed rows), to skip one that did not change. */
++	let lastSent: Uint8Array | undefined;
+ 	let pollTimer: ReturnType<typeof setInterval> | undefined;
+ 	const ran = (vm: KernelInstance) => vm.kernel.stats.idles + vm.kernel.stats.yields;
+ 	const gen = (vm: KernelInstance) => vm.kernel.display.stats.attaches + vm.kernel.display.stats.detaches;
+@@ -395,11 +400,18 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
+ 			return true;
+ 		}
+ 		const row = mode.width * 4, n = row * mode.height;
++		if (gen(vm) === sentGen && lastSent && lastSent.length === n && samePicture(px, mode, lastSent)) {
++			sentRan = ran(vm);
++			post({ t: "frame", id: w.id, mode, data: null });
++			return true;
++		}
+ 		const buf = spare && spare.byteLength >= n ? spare : new ArrayBuffer(n);
+ 		spare = undefined;
+ 		const data = new Uint8Array(buf, 0, n);
+ 		if (mode.stride === row) data.set(px.subarray(0, n));
+ 		else for (let y = 0; y < mode.height; y++) data.set(px.subarray(y * mode.stride, y * mode.stride + row), y * row);
++		if (!lastSent || lastSent.length !== n) lastSent = new Uint8Array(n);
++		lastSent.set(data);
+ 		sentRan = ran(vm);
+ 		sentGen = gen(vm);
+ 		post({ t: "frame", id: w.id, mode, data }, [buf]);
+diff --git a/js/core/worker-shared.ts b/js/core/worker-shared.ts
+index 802464b..2b3fa87 100644
+--- a/js/core/worker-shared.ts
++++ b/js/core/worker-shared.ts
+@@ -31,7 +31,10 @@
+ //               other's (sequentially consistent), so a write is never missed:
+ //               the worker sets IDLE before it checks BELL, the owner bumps
+ //               BELL before it checks IDLE.
+-//   FRAME_WANT  1: the owner wants a frame once the picture may have changed
++//   FRAME_WANT  1: the owner wants a frame once the picture may have changed;
++//               the worker clears it when it answers: with a frame, or when
++//               the pixels turn out the same as the last frame's (nothing is
++//               published; the owner asks again, at its next animation frame)
+ //   FRAME_NOW   id of the latest readFrame() (answered by "frame-ready")
+ //   CON_SIZE    the console size, rows << 16 | cols (0: none yet); applied
+ //               before the console bytes of the same drain, as the kernel
+@@ -78,8 +81,12 @@
+ // waits. A frame is copied only when asked for (FRAME_WANT, FRAME_NOW) and
+ // only if the kernel ran since the last one (or the mode changed): at the
+ // next clock read when the kernel runs; at once on a "kick" if it is idle.
++// A frame whose pixels equal the last one published is not published
++// (samePicture(): the guest ran, but did not draw, e.g. an X server idle on
++// /dev/fb0), so the sequence number counts frames with new pixels and the
++// owner neither copies nor converts a picture it already has.
+ 
+-import { xrgbToRgba, type DisplayFrame, type DisplayMode } from "./display.ts";
++import { samePicture, xrgbToRgba, type DisplayFrame, type DisplayMode } from "./display.ts";
+ import type { InputHost } from "./input.ts";
+ import type { Kernel } from "./kernel.ts";
+ import { EVDEV_OP, type FromWorker, type ToWorker } from "./worker-protocol.ts";
+@@ -439,6 +446,10 @@ export class SharedServer {
+ 	#fcap = 0;
+ 	#back = 2;
+ 	#published = 0;
++	/** The slot of the last frame published (-1: none in this buffer); the worker does not write it again until it is its back slot. */
++	#last = -1;
++	/** Frames not published because their pixels equal the last one's. */
++	unchanged = 0;
+ 	/** The display could not get a frame buffer: frames go by messages ("frame-want"). */
+ 	framesByMessage = false;
+ 
+@@ -593,7 +604,9 @@ export class SharedServer {
+ 			const gen = d.stats.attaches + d.stats.detaches;
+ 			if (running || ran !== this.#sentRan || gen !== this.#sentGen) {
+ 				Atomics.store(c, FRAME_WANT, 0);
+-				this.#publish(mode, d.pixels());
++				const px = d.pixels();
++				if (gen === this.#sentGen && px && this.#same(mode, px)) this.unchanged++;
++				else this.#publish(mode, px);
+ 				this.#sentRan = ran;
+ 				this.#sentGen = gen;
+ 			} else if (want) this.#wantPending = true;
+@@ -604,6 +617,15 @@ export class SharedServer {
+ 		}
+ 	}
+ 
++	/** Whether `px` has the pixels of the last frame published (in its slot, which only the owner reads now). */
++	#same(mode: DisplayMode, px: Uint8Array): boolean {
++		const h = this.#fi32!, last = this.#last;
++		if (last < 0) return false;
++		const s = F_SLOT + last * 4, n = mode.width * mode.height * 4;
++		if (h[s] !== mode.width || h[s + 1] !== mode.height || n > this.#fcap) return false;
++		return samePicture(px, mode, new Uint8Array(this.#fbuf!, FRAME_DATA + last * this.#fcap, n));
++	}
++
+ 	#publish(mode: DisplayMode, px: Uint8Array | null): void {
+ 		const h = this.#fi32!;
+ 		if (!px) return;
+@@ -616,6 +638,7 @@ export class SharedServer {
+ 		h[s] = mode.width;
+ 		h[s + 1] = mode.height;
+ 		Atomics.store(h, s + 2, ++this.#published);
++		this.#last = this.#back;
+ 		this.#back = Atomics.exchange(h, F_STATE, this.#back | FRESH) & 3;
+ 	}
+ 
+@@ -643,6 +666,7 @@ export class SharedServer {
+ 		this.#fi32 = new Int32Array(buf, 0, FRAME_DATA / 4);
+ 		this.#fcap = need;
+ 		this.#back = 2;
++		this.#last = -1;
+ 		// The front slot is 0 and the middle one 1, not fresh; slot seqs continue from the last buffer's.
+ 		Atomics.store(this.#fi32, F_STATE, 1);
+ 		for (let i = 0; i < 3; i++) this.#fi32[F_SLOT + i * 4 + 2] = this.#published;
+-- 
+2.55.0
+

@@ -11,6 +11,7 @@ with the features containers need that the stock kernel leaves out, and the reci
 | `unkernel-net`, `unkernel-netfilter` (release `v040e142`) | The earlier builds, **without the fix. Superseded: do not use them where memory can run out** | 11.6 / 12.1 MB |
 | `unkernel-stock-ad23026`, `unkernel-net-ad23026`, `unkernel-netfilter-ad23026` (release `vad23026`) | **Experimental**, for a newer unkernel: see [the section below](#experimental-kernels-for-a-newer-unkernel-upstream-commit-ad23026). They do not work with the SDK the other rows are for | 12.7 / 12.7 / 12.7 MB |
 | `unkernel-stock-ad23026-poll32`, `unkernel-net-ad23026-poll32`, `unkernel-netfilter-ad23026-poll32` (release `vad23026-poll32`) | **Experimental**, the same three builds with one change, and **superseding the `vad23026` files**: see [the section below](#experimental-the-ad23026-kernels-with-the-timer-poll-once-per-32-calls-poll32) | 12.7 / 12.7 / 12.7 MB |
+| `unkernel-net-ad23026-poll32-kbd`, `unkernel-netfilter-ad23026-poll32-kbd` (release `vad23026-poll32-kbd`) | **Experimental**, the `-poll32` net and netfilter builds with one more patch (a 2048-event keyboard buffer), **superseding** their `-poll32` files: see [the section below](#experimental-a-keyboard-buffer-for-bursts-of-keys--kbd) | 12.7 / 12.7 MB |
 
 Download them from the [releases](../../releases) (the `-tickfix` files are in `v040e142-tickfix`), or as OCI artifacts from
 `ghcr.io/johnhenry/unkernel-kernels` (tags `stock-tickfix-040e142`, `net-tickfix-040e142`, `netfilter-tickfix-040e142`; one
@@ -82,6 +83,22 @@ all matter. Not tested: Python, Node, other x86-64 distributions' roots, i386, a
 
 The builds are published, when a run is asked to, only as the rolling tags `x86exp-stock`, `x86exp-net` and `x86exp-netfilter` (and `<kind>-<short commit>-x86exp`) and the
 pre-release `x86exp`, never as `edge`, a pinned release or the latest release. They work only with the SDK package of the same run (`unkernel-x86exp.tgz`).
+
+## Experimental: a keyboard buffer for bursts of keys (`-kbd`)
+
+Release [`vad23026-poll32-kbd`](../../releases/tag/vad23026-poll32-kbd) and OCI tags `net-ad23026-poll32-kbd`, `netfilter-ad23026-poll32-kbd` hold the `-poll32` networking
+kernels rebuilt with one more patch, [`build-ad23026-poll32-kbd/patches/linux-kwinput/`](build-ad23026-poll32-kbd/patches/linux-kwinput): kwinput's keyboard asks for
+`input_set_events_per_packet(kbd, 256)`, so each evdev reader keeps 2048 events instead of the minimum, 64. With 64, a burst of 16 or more key presses reaching the guest
+at once overflowed the reader (`SYN_DROPPED`) and the whole burst was lost (6 of 936 events arrived in a test); with 2048, 511 presses survive and 512 overflow. Nothing
+else changed: the configurations (`configs/ad23026-poll32-kbd/`) equal those of `-poll32`, `uname -r` is unchanged and the 84 imports are the same.
+OCI tag `cgdev-ad23026-poll32-kbd` holds a third kernel from the same recipe (`./build.sh cgdev`: upstream's tree plus bpf(2) for cgroup device programs only).
+
+| File | What it is | Bytes | sha256 |
+|---|---|---|---|
+| `unkernel-net-ad23026-poll32-kbd.wasm` | As `unkernel-net-ad23026-poll32.wasm`, with the keyboard buffer | 12,661,315 | `4cc3b4b50630b18b3ef5ffe3bbdcbd42f99aa90e9a59dc3dffcf96ee9fd2107a` |
+| `unkernel-netfilter-ad23026-poll32-kbd.wasm` | As `unkernel-netfilter-ad23026-poll32.wasm`, with the keyboard buffer | 12,683,137 | `eac778c1e7157575086c8036bad2cd5726f377512d2c2735fdacfef7ee68be8a` |
+
+Source: upstream pithings/unkernel at commit ad2302694d52105f94d9ea5afeaf92ad22deca12 plus the patches and fragments under `build-ad23026-poll32-kbd/`.
 
 ## Experimental: the ad23026 kernels with the timer poll once per 32 calls (`-poll32`)
 
