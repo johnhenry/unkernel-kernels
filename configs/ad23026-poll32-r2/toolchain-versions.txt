@@ -1,0 +1,8 @@
+Debian clang version 22.1.8 (1~deb13u5)
+Debian LLD 22.1.8 (compatible with GNU linkers)
+0.16.0
+v24.22.3
+cmake version 3.31.6
+1.12.1
+gcc (Debian 14.2.0-19) 14.2.0
+mke2fs 1.47.2 (1-Jan-2025)

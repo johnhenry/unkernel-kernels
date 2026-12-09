@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 00:30:04 +0530
+Subject: [PATCH 01/16] kernel: add park points to kauditd and psimon
+
+Two kernel threads had no park point: their waits do not end on the
+wakeup kwparkd gives kernel threads, so every park cycle, and so every
+snapshot, failed with -EBUSY naming one of them.
+
+- psimon, the thread a privileged PSI trigger starts. kw_defconfig has
+  PSI, so on the default kernels a root process that writes a trigger to
+  /proc/pressure/memory (as a low-memory killer does) was enough.
+- kauditd, in kernels with CONFIG_AUDIT (kw_defconfig leaves it off;
+  Android's logd uses the audit netlink socket).
+
+Both park at the top of their loop, where they hold no locks, and their
+waits also end while kw_park_pending(). psimon resumes in a loop function
+that does not redo sched_set_fifo_low(), and takes its wakeup after the
+wait, so a park that ends the wait does not consume a pending poll. The
+two patches sit with the kthread park points.
+
+(wasmdroid fork Aditya1404Sal/unkernel commit 0d1dfd30e9a1fa42b8651783908f3475fd105ccb, its change to the kernel tree)
+---
+ kernel/audit.c     |  7 ++++++-
+ kernel/sched/psi.c | 21 +++++++++++++++------
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/kernel/audit.c b/kernel/audit.c
+index 9412af914..7b080bde5 100644
+--- a/kernel/audit.c
++++ b/kernel/audit.c
+@@ -63,6 +63,7 @@
+ #include <net/ipv6.h>
+ #include <linux/sctp.h>
+ #include <linux/overflow.h>
++#include <linux/kw_park.h>
+ 
+ #include "audit.h"
+ 
+@@ -892,6 +893,9 @@ static int kauditd_thread(void *dummy)
+ 
+ 	set_freezable();
+ 	while (!kthread_should_stop()) {
++		/* No locks, no netns or socket held: resume from the top (kw_park.h). */
++		kw_park_point(kauditd_thread, dummy);
++
+ 		/* NOTE: see the lock comments in auditd_send_unicast_skb() */
+ 		rcu_read_lock();
+ 		ac = rcu_dereference(auditd_conn);
+@@ -951,7 +955,8 @@ static int kauditd_thread(void *dummy)
+ 		 *       do the multicast send and rotate records from the
+ 		 *       main queue to the retry/hold queues */
+ 		wait_event_freezable(kauditd_wait,
+-				(skb_queue_len_lockless(&audit_queue) ? 1 : 0));
++				(skb_queue_len_lockless(&audit_queue) ? 1 : 0) ||
++				kw_park_pending());
+ 	}
+ 
+ 	return 0;
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index 4e1524106..d4b4d2af4 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -139,6 +139,7 @@
+ #include <linux/sched/clock.h>
+ #include <linux/workqueue.h>
+ #include <linux/psi.h>
++#include <linux/kw_park.h>
+ #include "sched.h"
+ 
+ static int psi_bug __read_mostly;
+@@ -735,24 +736,32 @@ static void psi_rtpoll_work(struct psi_group *group)
+ 	mutex_unlock(&group->rtpoll_trigger_lock);
+ }
+ 
+-static int psi_rtpoll_worker(void *data)
++/* psimon's loop; it also resumes here after parking (kw_park.h). */
++static int psi_rtpoll_loop(void *data)
+ {
+ 	struct psi_group *group = (struct psi_group *)data;
+ 
+-	sched_set_fifo_low(current);
+-
+ 	while (true) {
++		kw_park_point(psi_rtpoll_loop, group);
++		/* A park ends the wait too; the wakeup is taken only here. */
+ 		wait_event_interruptible(group->rtpoll_wait,
+-				atomic_cmpxchg(&group->rtpoll_wakeup, 1, 0) ||
+-				kthread_should_stop());
++				atomic_read(&group->rtpoll_wakeup) ||
++				kthread_should_stop() || kw_park_pending());
+ 		if (kthread_should_stop())
+ 			break;
+ 
+-		psi_rtpoll_work(group);
++		if (atomic_cmpxchg(&group->rtpoll_wakeup, 1, 0))
++			psi_rtpoll_work(group);
+ 	}
+ 	return 0;
+ }
+ 
++static int psi_rtpoll_worker(void *data)
++{
++	sched_set_fifo_low(current);
++	return psi_rtpoll_loop(data);
++}
++
+ static void poll_timer_fn(struct timer_list *t)
+ {
+ 	struct psi_group *group = timer_container_of(group, t, rtpoll_timer);

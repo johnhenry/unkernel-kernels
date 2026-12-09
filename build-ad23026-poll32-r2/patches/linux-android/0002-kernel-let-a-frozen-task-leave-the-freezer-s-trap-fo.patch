@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 00:30:41 +0530
+Subject: [PATCH 02/16] kernel: let a frozen task leave the freezer's trap for
+ a park cycle
+
+A task frozen by the cgroup v2 freezer sleeps in do_freezer_trap(),
+inside get_signal(), and never gets back to the user-mode boundary where
+it would park while the cgroup stays frozen: kwparkd's wakeup only sends
+it back into the trap. Every park cycle, and so every snapshot, of a
+machine with a frozen cgroup ended with -EBUSY naming that task (Android
+freezes every cached app this way).
+
+A new generic patch, with the park points: while user tasks are asked to
+park, get_signal() returns with no signal instead of trapping again. The
+arch patch's kw_park_user() sets TIF_SIGPENDING again for such a task, so
+it traps again on its way back to user mode; it stays counted frozen
+throughout. A cycle that fails (kw_park_abort()) sets it again too, as
+cgroup_freeze_task() does, for a frozen task that left the trap but had
+not parked yet: that one would otherwise run on in user mode, counted
+frozen, until some later signal.
+
+kwtest's park checks freeze two children that count in a busy loop: the
+counts stay still across a cycle that completes and across one that a
+stopped child makes fail. With the window between leaving the trap and
+the park check widened past the cycle's deadline (a debug delay, not in
+the tree), the count moved by hundreds of millions without the re-arm
+and stayed still with it, on UP and on 2 CPUs.
+
+(wasmdroid fork Aditya1404Sal/unkernel commit 8b8a0a625c66a85a587c7b57eb51afdcafe2cdae, its change to the kernel tree)
+---
+ arch/wasm/include/asm/park.h |  3 ---
+ arch/wasm/kernel/park.c      | 44 +++++++++++++++++++++++++++++++++++-
+ arch/wasm/kernel/traps.c     |  3 ++-
+ include/linux/kw_park.h      | 16 +++++++++++++
+ kernel/signal.c              | 15 +++++++++++-
+ 5 files changed, 75 insertions(+), 6 deletions(-)
+
+diff --git a/arch/wasm/include/asm/park.h b/arch/wasm/include/asm/park.h
+index 9525858d7..a3fd424a8 100644
+--- a/arch/wasm/include/asm/park.h
++++ b/arch/wasm/include/asm/park.h
+@@ -24,8 +24,6 @@ struct task_struct;
+ #endif
+ 
+ #ifdef CONFIG_KW_PARK
+-/* Set while user tasks are asked to park at the top of user_mode_loop(). */
+-extern int kw_park_users;
+ /* Set once every task but the idle tasks is parked: arch_cpu_idle() finishes. */
+ extern int kw_park_final;
+ 
+@@ -54,7 +52,6 @@ void __noreturn kw_park_cpu_resume(unsigned int cpu);
+ void kw_park_idle(void);
+ #endif
+ #else
+-static const int kw_park_users;
+ static const int kw_park_final;
+ static inline void kw_park_user(void)
+ {
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+index f027eb01e..377819fcf 100644
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -96,6 +96,7 @@
+  */
+ 
+ #include <linux/bitmap.h>
++#include <linux/cgroup.h>
+ #include <linux/cpu.h>
+ #include <linux/cpuidle.h>
+ #include <linux/gfp.h>
+@@ -289,7 +290,17 @@ static void kw_park_self(int (*fn)(void *), void *arg)
+ 
+ void kw_park_user(void)
+ {
++	struct sighand_struct *sighand = current->sighand;
++
+ 	local_irq_enable();
++	/*
++	 * A task the cgroup freezer holds left its trap to park here
++	 * (get_signal()): it traps again on its way back to user mode.
++	 */
++	spin_lock_irq(&sighand->siglock);
++	if ((current->jobctl & JOBCTL_TRAP_FREEZE) || cgroup_task_frozen(current))
++		recalc_sigpending();
++	spin_unlock_irq(&sighand->siglock);
+ 	kw_park_self(NULL, NULL);
+ 	/* Called off (SMP): what arrived meanwhile, as kw_park_resume() does. */
+ 	local_irq_disable();
+@@ -441,13 +452,44 @@ static int kw_park_phase(int *flag, bool kthreads, unsigned long deadline)
+ 	return left;
+ }
+ 
++/*
++ * A task the cgroup freezer holds left its trap for this cycle with
++ * TIF_SIGPENDING cleared (get_signal()), and only its park sets that again
++ * (kw_park_user()). One that had not parked yet when the cycle failed
++ * would go on in user mode while counted frozen: set it again, as
++ * cgroup_freeze_task() does, so that it traps on its way out (on SMP, one
++ * already in user mode leaves it for the kick).
++ */
++static void kw_park_retrap_frozen(void)
++{
++	struct task_struct *g, *t;
++	unsigned long flags;
++
++	rcu_read_lock();
++	for_each_process_thread(g, t) {
++		if ((t->flags & PF_KTHREAD) ||
++		    READ_ONCE(t->thread.park_state) != KW_PARK_NONE ||
++		    !lock_task_sighand(t, &flags))
++			continue;
++		if ((t->jobctl & JOBCTL_TRAP_FREEZE) || cgroup_task_frozen(t))
++			signal_wake_up(t, false);
++		unlock_task_sighand(t, &flags);
++	}
++	rcu_read_unlock();
++}
++
+ /* The cycle failed: resume everything (kwparkd). */
+ static void kw_park_abort(void)
+ {
+ 	WRITE_ONCE(kw_park_users, 0);
+ 	WRITE_ONCE(kw_park_kthreads, 0);
+-	/* SMP: pairs with kw_park_self()'s, for a task parking just now. */
++	/*
++	 * SMP: pairs with kw_park_self()'s, for a task parking just now. A
++	 * frozen task's get_signal() reads kw_park_users under its siglock,
++	 * which kw_park_retrap_frozen() takes after this.
++	 */
+ 	smp_mb();
++	kw_park_retrap_frozen();
+ 	kw_unpark_all();
+ 	kw_park_finish(-EBUSY);
+ }
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+index 525dacb6d..c35bb1f26 100644
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/entry-common.h>
+ #include <linux/irq-entry-common.h>
++#include <linux/kw_park.h>
+ #include <linux/nospec.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
+@@ -157,7 +158,7 @@ void __noreturn user_mode_loop(struct pt_regs *regs)
+ 		 * The exit work is done: the task's whole state is in *regs, and
+ 		 * it can park here (park.c) to resume on a fresh stack.
+ 		 */
+-		if (unlikely(READ_ONCE(kw_park_users)))
++		if (kw_park_users_pending())
+ 			kw_park_user();
+ 
+ 		/*
+diff --git a/include/linux/kw_park.h b/include/linux/kw_park.h
+index 066fefea3..113489544 100644
+--- a/include/linux/kw_park.h
++++ b/include/linux/kw_park.h
+@@ -25,6 +25,7 @@ struct notifier_block;
+ 
+ #ifdef CONFIG_KW_PARK
+ extern int kw_park_kthreads;
++extern int kw_park_users;
+ 
+ void kw_park_kthread(int (*fn)(void *), void *arg);
+ 
+@@ -47,6 +48,16 @@ static inline bool kw_park_pending(void)
+ 	return unlikely(READ_ONCE(kw_park_kthreads));
+ }
+ 
++/*
++ * True while user tasks are asked to park at their user-mode boundary. A
++ * user task that sleeps on its way there, never reaching it (the cgroup
++ * freezer's trap in get_signal()), leaves that sleep while this is set.
++ */
++static inline bool kw_park_users_pending(void)
++{
++	return unlikely(READ_ONCE(kw_park_users));
++}
++
+ /*
+  * Park here if asked to. A parked thread resumes on a fresh stack in
+  * fn(arg), whose return value is its exit code as for a kthread function,
+@@ -67,6 +78,11 @@ static inline bool kw_park_pending(void)
+ 	return false;
+ }
+ 
++static inline bool kw_park_users_pending(void)
++{
++	return false;
++}
++
+ static inline void kw_park_point(int (*fn)(void *), void *arg)
+ {
+ }
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 6e3950939..2dddd5423 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -45,6 +45,7 @@
+ #include <linux/compiler.h>
+ #include <linux/posix-timers.h>
+ #include <linux/cgroup.h>
++#include <linux/kw_park.h>
+ #include <linux/audit.h>
+ #include <linux/sysctl.h>
+ #include <uapi/linux/pidfd.h>
+@@ -2964,8 +2965,20 @@ bool get_signal(struct ksignal *ksig)
+ 			if (current->jobctl & JOBCTL_TRAP_MASK) {
+ 				do_jobctl_trap();
+ 				spin_unlock_irq(&sighand->siglock);
+-			} else if (current->jobctl & JOBCTL_TRAP_FREEZE)
++			} else if (current->jobctl & JOBCTL_TRAP_FREEZE) {
++				/*
++				 * A park cycle (linux/kw_park.h) waits for this
++				 * task at its user-mode boundary: leave with no
++				 * signal. The park sets TIF_SIGPENDING again, so
++				 * the task traps again once resumed.
++				 */
++				if (kw_park_users_pending()) {
++					clear_thread_flag(TIF_SIGPENDING);
++					spin_unlock_irq(&sighand->siglock);
++					return false;
++				}
+ 				do_freezer_trap();
++			}
+ 
+ 			goto relock;
+ 		}

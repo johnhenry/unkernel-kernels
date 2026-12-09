@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dib <dib@localhost>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wasm: poll the timer tick once per 32 calls of cond_resched()
+
+kw_cond_resched_poll() looks at the clock and takes the pending timer and
+host interrupts once per KW_RESCHED_POLL calls of __cond_resched(), and
+upstream sets that to 128. A loop that stays in the kernel (direct reclaim
+when the machine is nearly out of memory, retrying until the OOM victim has
+exited) then sees the tick that lets the victim run only once per 128
+calls. An earlier tick fix (one call in 32) polled four times as often. In a
+stress case that runs a 256 MiB guest close to its memory limit, the kernel
+with 128 reported itself unhealthy in 3 of 128 attempts (2 of 40 and 1 of
+88, two series) and the kernel with 32 in 0 of 180.
+
+Only the rate changes: the same exclusions (interrupts disabled, interrupt
+context), the same per-CPU counter.
+---
+ arch/wasm/kernel/irq.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -165,8 +165,12 @@ void wasm_poll_irqs(struct pt_regs *regs)
+ 	irq_exit_rcu();
+ }
+
+-/* Calls of cond_resched() per poll: reading the clock is a host call. */
+-#define KW_RESCHED_POLL		128
++/*
++ * Calls of cond_resched() per poll: reading the clock is a host call. A
++ * loop that holds the CPU in the kernel (direct reclaim near out of memory)
++ * sees the tick that lets another task run once per this many calls.
++ */
++#define KW_RESCHED_POLL		32
+
+ static DEFINE_PER_CPU(unsigned int, kw_resched_calls);
+
+--
+2.43.0
+

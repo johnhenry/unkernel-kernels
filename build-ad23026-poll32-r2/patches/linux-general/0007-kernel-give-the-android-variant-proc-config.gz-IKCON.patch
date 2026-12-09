@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 01:02:28 +0530
+Subject: [PATCH 07/16] kernel: give the android variant /proc/config.gz
+ (IKCONFIG_PROC)
+
+Android reads the kernel's configuration from /proc/config.gz.
+system_server's low-memory report after a process death calls
+libandroid_runtime's isVmapStack, which aborts the process when the
+file is missing; the VINTF compatibility check reads it too.
+
+kernel/configs.o did not build for wasm: its inline asm puts the config
+data in .rodata with .pushsection, which the wasm assembler does not
+have, so clang stops ("data symbols must live in a data section"). A new
+generic patch, placed after the cond_resched() poll, puts the data in a
+data section of its own on wasm; other architectures are unchanged, and
+nothing changes while IKCONFIG is off. android.config turns on IKCONFIG
+and IKCONFIG_PROC.
+
+Size: gzip -9 of the bundle unkernel.wasm +29,022 B, raw +26,622 B;
+vmlinux32.wasm UP +13,210 B, SMP +12,916 B: the compressed config, which
+does not compress again.
+
+(wasmdroid fork Aditya1404Sal/unkernel commit 45aeee7b77421f3b9f43f7047eb14f1f27183fe0, its change to the kernel tree)
+---
+ kernel/configs.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/kernel/configs.c b/kernel/configs.c
+index a28c79c5f..8e273f23a 100644
+--- a/kernel/configs.c
++++ b/kernel/configs.c
+@@ -21,7 +21,12 @@
+  * a binary kernel image or a module. See scripts/extract-ikconfig.
+  */
+ asm (
++#ifdef CONFIG_WASM
++/* The wasm assembler has no .pushsection: a data section of its own. */
++"	.section .rodata.kernel_config_data, \"\", @	\n"
++#else
+ "	.pushsection .rodata, \"a\"		\n"
++#endif
+ "	.ascii \"IKCFG_ST\"			\n"
+ "	.global kernel_config_data		\n"
+ "kernel_config_data:				\n"
+@@ -29,7 +34,9 @@ asm (
+ "	.global kernel_config_data_end		\n"
+ "kernel_config_data_end:			\n"
+ "	.ascii \"IKCFG_ED\"			\n"
++#ifndef CONFIG_WASM
+ "	.popsection				\n"
++#endif
+ );
+ 
+ #ifdef CONFIG_IKCONFIG_PROC

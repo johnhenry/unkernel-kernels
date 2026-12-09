@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 11:17:36 +0530
+Subject: [PATCH 11/16] kernel: raise irq_work by a self-IPI in the android
+ variant
+
+arch/wasm had no way to raise irq_work: arch_irq_work_has_interrupt() was
+false, so queued work ran from the timer tick only (10 ms at HZ=100). The
+BPF memory allocator refills its per-CPU caches by irq_work, so a
+BPF_F_NO_PREALLOC hash map took 4 quick inserts (the prefill) and then
+failed with -ENOMEM until the next tick. Android's netd maps are such
+maps: system_server's first write of netd's uid permission map failed
+with ENOMEM.
+
+KW_ANDROID_IRQ_WORK_RAISE, off by default and on in android.config, adds
+KW_IPI_IRQ_WORK (bit 28 of a CPU's word of pending interrupts, next to
+the four IPIs; KW_IPI_MASK grows to bits 24-28). arch_irq_work_raise()
+sets it on this CPU, kw_handle_ipis() runs irq_work_run() for it, and
+arch_irq_work_has_interrupt() is true. Only SMP kernels: a UP kernel has
+no IPI words and keeps the tick.
+
+A snapshot does not lose a raise: the words are cleared at a restore
+(kw_irq_words_reset() for CPUs 1 and up, the host for CPU 0), so
+__kw_resume() raises KW_IPI_IRQ_WORK again on every online CPU, and
+whatever irq_work is queued runs (a raise with an empty list is a no-op).
+
+It is a fixup of the arch patch, whose message lists it among the
+android variant's options; smp.md and kernel.md describe bit 28.
+
+Size: vmlinux32.wasm SMP -58 B, UP unchanged; the bundle unkernel.wasm
+-709 B raw, gzip -9 -19 B (noise).
+
+(wasmdroid fork Aditya1404Sal/unkernel commit c7a25cf111926446cdcac225ab9afff62c032e89, its change to the kernel tree)
+---
+ arch/wasm/Kconfig                | 14 ++++++++++++++
+ arch/wasm/include/asm/irq.h      |  6 ++++++
+ arch/wasm/include/asm/irq_work.h | 11 +++++++++++
+ arch/wasm/kernel/park.c          |  9 +++++++++
+ arch/wasm/kernel/smp.c           | 12 ++++++++++++
+ 5 files changed, 52 insertions(+)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+index 6e143cc30..97025b275 100644
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -89,6 +89,20 @@ config KW_ANDROID_EFFICIENT_UNALIGNED
+ 	  programs (offload.o, clatd.o) need. Wasm atomics still need
+ 	  natural alignment. Only for the android variant; if unsure, say N.
+ 
++# On only in the android variant (arch/wasm/configs/android.config).
++config KW_ANDROID_IRQ_WORK_RAISE
++	bool "irq_work raised by a self-IPI (android variant)"
++	help
++	  irq_work_queue() sets KW_IPI_IRQ_WORK in this CPU's word of
++	  pending interrupts, so the work runs as soon as interrupts are
++	  enabled again instead of at the next tick (10 ms at HZ=100). The
++	  BPF memory allocator refills its per-CPU caches by irq_work: from
++	  the tick alone, quick inserts into a BPF_F_NO_PREALLOC hash map (as
++	  Android's netd maps get) empty the cache and fail with -ENOMEM.
++	  SMP kernels only: a UP kernel has no IPI words and keeps running
++	  irq_work from the tick. Only for the android variant; if unsure,
++	  say N.
++
+ config 64BIT
+ 	def_bool y
+ 
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+index b28ecdcad..7a9df2c5b 100644
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -32,7 +32,13 @@
+ #define KW_IPI_STOP			26
+ /* No handler: ends a blocking wait for a lock or a csd (wait.c). */
+ #define KW_IPI_KICK			27
++#ifdef CONFIG_KW_ANDROID_IRQ_WORK_RAISE
++/* arch_irq_work_raise(): run this CPU's irq_work (smp.c). */
++#define KW_IPI_IRQ_WORK			28
++#define KW_IPI_MASK			(31U << KW_IPI_RESCHEDULE)
++#else
+ #define KW_IPI_MASK			(15U << KW_IPI_RESCHEDULE)
++#endif
+ 
+ #include <asm-generic/irq.h>
+ 
+diff --git a/arch/wasm/include/asm/irq_work.h b/arch/wasm/include/asm/irq_work.h
+index 453770532..6d15acfc9 100644
+--- a/arch/wasm/include/asm/irq_work.h
++++ b/arch/wasm/include/asm/irq_work.h
+@@ -3,6 +3,16 @@
+ #ifndef _ASM_WASM_IRQ_WORK_H
+ #define _ASM_WASM_IRQ_WORK_H
+ 
++#if defined(CONFIG_KW_ANDROID_IRQ_WORK_RAISE) && defined(CONFIG_SMP)
++/*
++ * arch_irq_work_raise() sets KW_IPI_IRQ_WORK in this CPU's word (smp.c),
++ * taken when interrupts are enabled again.
++ */
++static inline bool arch_irq_work_has_interrupt(void)
++{
++	return true;
++}
++#else
+ /*
+  * There is no self-IPI to raise: queued irq_work runs from the timer tick
+  * (irq_work_tick()), and NO_HZ keeps the tick while some is pending.
+@@ -11,5 +21,6 @@ static inline bool arch_irq_work_has_interrupt(void)
+ {
+ 	return false;
+ }
++#endif
+ 
+ #endif /* _ASM_WASM_IRQ_WORK_H */
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+index 5cf629632..ca210900a 100644
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -1021,6 +1021,15 @@ asmlinkage void __noreturn __kw_resume(void)
+ 
+ 	kw_host_reset(wasm_kw_cpu);
+ 	kw_irq_words_reset();
++#ifdef CONFIG_KW_ANDROID_IRQ_WORK_RAISE
++	/*
++	 * A raise of irq_work queued before the snapshot point may have been
++	 * in a word cleared now (CPU 0's by the host): raise it again on
++	 * every CPU, as irq_work_queue() does not while its list is not empty.
++	 */
++	for_each_online_cpu(cpu)
++		kw_irq_raise(cpu, BIT(KW_IPI_IRQ_WORK));
++#endif
+ 	kw_stack_drops_reset();
+ 	memset(kw_park_slots, 0, sizeof(kw_park_slots));
+ 	cpumask_clear(&kw_park_back);
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+index c9a2da166..44212b403 100644
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -20,6 +20,7 @@
+ #include <linux/cpu.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/irq_work.h>
+ #include <linux/memblock.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/task_stack.h>
+@@ -166,12 +167,23 @@ static void __noreturn kw_ipi_stop(void)
+ 	}
+ }
+ 
++#ifdef CONFIG_KW_ANDROID_IRQ_WORK_RAISE
++void arch_irq_work_raise(void)
++{
++	kw_irq_raise(smp_processor_id(), BIT(KW_IPI_IRQ_WORK));
++}
++#endif
++
+ void kw_handle_ipis(u32 bits)
+ {
+ 	if (bits & BIT(KW_IPI_RESCHEDULE))
+ 		scheduler_ipi();
+ 	if (bits & BIT(KW_IPI_CALL_FUNC))
+ 		generic_smp_call_function_interrupt();
++#ifdef CONFIG_KW_ANDROID_IRQ_WORK_RAISE
++	if (bits & BIT(KW_IPI_IRQ_WORK))
++		irq_work_run();
++#endif
+ 	if (bits & BIT(KW_IPI_STOP))
+ 		kw_ipi_stop();
+ }

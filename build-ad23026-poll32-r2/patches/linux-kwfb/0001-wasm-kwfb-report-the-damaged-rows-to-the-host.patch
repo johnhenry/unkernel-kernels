@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dib <dib@localhost>
+Date: Wed, 9 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wasm: kwfb: report the damaged rows to the host
+
+The host read the whole frame buffer whenever the kernel had run since
+the last frame and compared it with the last one it sent, because kwfb
+says nothing about writes: the pixels are plain kernel memory that user
+space writes through a mapping inserted up front (remap_pfn_range). An X
+server idle on /dev/fb0 keeps the kernel running, so the host compared
+1.2 MB at 640x480 (0.17 ms on Node 26; 1.1 ms at 1920x1080) up to its
+frame rate for a picture that did not change.
+
+Now, if the host takes a damage record (wasm_driver_fb_damage_init()
+returns 0), kwfb reports which rows may have changed in struct
+kwfb_damage, in kernel memory, which the host reads in place:
+- write() adds the rows it wrote;
+- a mapping is write-notify: its pages are faulted in (kwfb_vm_fault())
+  read-only and page_mkwrite (kwfb_vm_mkwrite()) sees the first write to
+  each, as fbdev's deferred I/O does. The page is marked dirty and its
+  rows become "live" (writable without a fault). 50 ms after the first
+  write of a round a work write-protects the dirty pages again
+  (mapping_wrprotect_range(); the buffer is one contiguous allocation and
+  one file has mappings at a time) and moves the live rows to the
+  written ones. The page stays locked from page_mkwrite until the fault
+  has made the PTE writable (VM_FAULT_LOCKED), and the work locks each
+  page before it protects it, so no PTE becomes writable unseen.
+The host takes the written rows (atomic exchange) when the sequence
+number moved and reads the live rows every time: an idle screen costs it
+two loads and no read of the pixels. A program that keeps drawing costs
+one fault per page it touches per 50 ms.
+
+The import is named *_init so that an SDK that does not know it answers
+-ENODEV (it stubs unknown wasm_driver_*_init imports); the mapping is
+then upstream's and the host compares. Not proposed upstream yet.
+---
+ drivers/video/fbdev/kwfb.c | 286 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 282 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/video/fbdev/kwfb.c b/drivers/video/fbdev/kwfb.c
+index a089e58..7851eec 100644
+--- a/drivers/video/fbdev/kwfb.c
++++ b/drivers/video/fbdev/kwfb.c
+@@ -48,6 +48,28 @@
+  * change (all in process context, under info->lock) ask and attach through
+  * kw_host_call(). The host reads the pixels while other CPUs draw, as on
+  * UP while it runs: tearing is possible, as without vsync anywhere.
++ *
++ * Damage (not upstream yet): if
++ * the host takes a damage record (wasm_driver_fb_damage_init() == 0), the
++ * driver reports which rows may have changed, so that the host reads and
++ * compares nothing while nothing is drawn. struct kwfb_damage is in kernel
++ * memory and the host reads it in place. Every way user space can write the
++ * pixels is reported:
++ *  - write() adds the rows it wrote to the record;
++ *  - a mapping no longer gets the pages up front (remap_pfn_range): they
++ *    are faulted in, read-only (page_mkwrite makes the mapping write-notify,
++ *    as fbdev's deferred I/O does), so the first write to a page faults.
++ *    kwfb_vm_mkwrite() marks the page dirty and adds its rows to the "live"
++ *    rows, those that may change at any time without a fault; the page is
++ *    then writable. KWFB_DMG_DELAY_MS after the first write of a round, a
++ *    work write-protects the dirty pages again (mapping_wrprotect_range()),
++ *    then moves the live rows to the written ones and clears them.
++ * The host takes the written rows (an atomic exchange) when the sequence
++ * number moved, and reads the live rows every time: so a round of drawing
++ * is seen at once and its end once, and an idle screen costs the host two
++ * loads. A program that keeps drawing costs one fault per page it touches
++ * per KWFB_DMG_DELAY_MS. A host without the import (an SDK that does not
++ * know it answers -ENODEV) gets the mapping as before and compares.
+  */
+ 
+ #include <linux/platform_device.h>
+@@ -56,6 +78,10 @@
+ #include <linux/init.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pagemap.h>
++#include <linux/rmap.h>
++#include <linux/workqueue.h>
+ #include <asm/wasm.h>
+ 
+ #define KWFB_DEF_W	640
+@@ -65,6 +91,14 @@
+ #define KWFB_MAX_BYTES	(PAGE_SIZE << MAX_PAGE_ORDER)
+ /* DRM_FORMAT_XRGB8888, fourcc "XR24". */
+ #define KWFB_FORMAT	0x34325258
++#define KWFB_MAX_PAGES	(KWFB_MAX_BYTES >> PAGE_SHIFT)
++/* The damage record (struct kwfb_damage): "KWDM", version 1. */
++#define KWFB_DMG_MAGIC	0x4d44574b
++#define KWFB_DMG_VERSION	1
++/* An empty row range is y0 >= y1; this y0 (with y1 0) is the empty one. */
++#define KWFB_DMG_EMPTY	0x7fffffff
++/* How long pages stay writable after the first write of a round. */
++#define KWFB_DMG_DELAY_MS	50
+ 
+ /* Host imports, module "unkernel" (js/core/display.ts). Never suspend. */
+ /* < 0: the host has no display (no device is registered). */
+@@ -82,6 +116,35 @@ u32 wasm_driver_fb_mode(void)
+ u32 wasm_driver_fb_attach(void *pixels, u32 width, u32 height, u32 stride,
+ 			  u32 format)
+ 	__unkernel_import(wasm_driver_fb_attach);
++/*
++ * The host may read @rec (struct kwfb_damage) to learn which rows changed:
++ * 0 if it does, < 0 if not (then it compares pictures, and the mapping
++ * stays as upstream's). Named *_init so that an SDK that does not know it
++ * answers -ENODEV (js/core/kernel.ts stubs unknown wasm_driver_*_init).
++ */
++int wasm_driver_fb_damage_init(void *rec)
++	__unkernel_import(wasm_driver_fb_damage_init);
++
++/*
++ * What the host reads (js/core/display.ts, takeDamage()): 32-bit words,
++ * little endian. Rows are [y0, y1) of the current mode, empty if y0 >= y1.
++ */
++struct kwfb_damage {
++	u32 magic;		/* KWFB_DMG_MAGIC */
++	u32 version;		/* KWFB_DMG_VERSION */
++	atomic_t seq;		/* + 1 after rows are added to y0, y1 */
++	atomic_t y0, y1;	/* rows written since the host took them (it swaps in KWFB_DMG_EMPTY, 0) */
++	atomic_t live_y0, live_y1; /* rows of pages a mapping may write without a fault now */
++	atomic_t valid;		/* 1: every write is reported; 0: not (compare) */
++};
++
++static struct kwfb_damage kwfb_dmg __aligned(64) = {
++	.magic = KWFB_DMG_MAGIC,
++	.version = KWFB_DMG_VERSION,
++	.y0 = ATOMIC_INIT(KWFB_DMG_EMPTY),
++	.live_y0 = ATOMIC_INIT(KWFB_DMG_EMPTY),
++	.valid = ATOMIC_INIT(1),
++};
+ 
+ #ifdef CONFIG_SMP
+ static long kwfb_mode_fn(void *unused)
+@@ -128,10 +191,134 @@ struct kwfb {
+ 	size_t alloc;		/* bytes allocated (page aligned) */
+ 	u32 width, height;
+ 	u32 mm_w, mm_h;		/* size of the picture on the host, 0: unknown */
++	/* Damage (top of this file); fixed at init: */
++	bool track;		/* the host reads kwfb_dmg */
++	/* under dmg_lock: */
++	struct mutex dmg_lock;
++	struct address_space *mapping;	/* of the file whose mappings exist, NULL: none */
++	unsigned long dirty[BITS_TO_LONGS(KWFB_MAX_PAGES)];	/* pages made writable */
++	struct delayed_work dmg_work;
+ };
+ 
+ static struct kwfb kwfb;
+ 
++static void kwfb_atomic_min(atomic_t *v, int x)
++{
++	int old = atomic_read(v);
++
++	while (x < old && !atomic_try_cmpxchg(v, &old, x))
++		;
++}
++
++static void kwfb_atomic_max(atomic_t *v, int x)
++{
++	int old = atomic_read(v);
++
++	while (x > old && !atomic_try_cmpxchg(v, &old, x))
++		;
++}
++
++/* Rows [y0, y1) were written: add them for the host, then move seq (ordered). */
++static void kwfb_dmg_rows(int y0, int y1)
++{
++	if (y0 >= y1)
++		return;
++	kwfb_atomic_min(&kwfb_dmg.y0, y0);
++	kwfb_atomic_max(&kwfb_dmg.y1, y1);
++	atomic_inc_return(&kwfb_dmg.seq);
++}
++
++/* The rows that bytes [off, off + len) of the buffer touch. */
++static void kwfb_dmg_span(size_t off, size_t len, int *y0, int *y1)
++{
++	size_t stride = (size_t)kwfb.width * 4;
++	size_t end = min_t(size_t, off + len, stride * kwfb.height);
++
++	if (!len || off >= end) {
++		*y0 = KWFB_DMG_EMPTY;
++		*y1 = 0;
++		return;
++	}
++	*y0 = off / stride;
++	*y1 = DIV_ROUND_UP(end, stride);
++}
++
++/* Page @i may now be written through a mapping: its rows are live. Under dmg_lock. */
++static void kwfb_dmg_live_page(unsigned long i)
++{
++	int y0, y1;
++
++	kwfb_dmg_span(i << PAGE_SHIFT, PAGE_SIZE, &y0, &y1);
++	if (y0 >= y1)
++		return;
++	kwfb_atomic_max(&kwfb_dmg.live_y1, y1);
++	kwfb_atomic_min(&kwfb_dmg.live_y0, y0);
++	atomic_inc_return(&kwfb_dmg.seq);
++}
++
++/*
++ * No page is writable any more: the live rows become written rows, then
++ * they are cleared (a host that reads live as empty from now on finds them
++ * in y0, y1 under the new seq). Under dmg_lock.
++ */
++static void kwfb_dmg_live_end(void)
++{
++	kwfb_dmg_rows(atomic_read(&kwfb_dmg.live_y0),
++		      atomic_read(&kwfb_dmg.live_y1));
++	atomic_set(&kwfb_dmg.live_y0, KWFB_DMG_EMPTY);
++	atomic_set(&kwfb_dmg.live_y1, 0);
++}
++
++/*
++ * The end of a round of drawing through a mapping: write-protect the pages
++ * written since the last round, so that the next write faults again
++ * (kwfb_vm_mkwrite()), then report their rows.
++ */
++static void kwfb_dmg_work(struct work_struct *work)
++{
++	unsigned long i, pfn;
++
++	mutex_lock(&kwfb.dmg_lock);
++	if (kwfb.pixels && kwfb.mapping) {
++		pfn = PHYS_PFN(virt_to_phys(kwfb.pixels));
++		for_each_set_bit(i, kwfb.dirty, kwfb.alloc >> PAGE_SHIFT) {
++			struct page *page = pfn_to_page(pfn + i);
++
++			/*
++			 * A fault that is making the page writable holds its
++			 * lock from kwfb_vm_mkwrite() until the PTE is set:
++			 * wait for it, so that its PTE is protected below.
++			 */
++			lock_page(page);
++			mapping_wrprotect_range(kwfb.mapping, i, pfn + i, 1);
++			unlock_page(page);
++		}
++	}
++	bitmap_zero(kwfb.dirty, KWFB_MAX_PAGES);
++	kwfb_dmg_live_end();
++	mutex_unlock(&kwfb.dmg_lock);
++}
++
++/*
++ * A new buffer (or none): nothing of the old one is pending (no mapping
++ * exists now, see kwfb_check_var() and release), the host starts from the
++ * new picture (its attach).
++ */
++static void kwfb_dmg_reset(void)
++{
++	if (!kwfb.track)
++		return;
++	cancel_delayed_work_sync(&kwfb.dmg_work);
++	mutex_lock(&kwfb.dmg_lock);
++	bitmap_zero(kwfb.dirty, KWFB_MAX_PAGES);
++	atomic_set(&kwfb_dmg.live_y0, KWFB_DMG_EMPTY);
++	atomic_set(&kwfb_dmg.live_y1, 0);
++	atomic_set(&kwfb_dmg.y0, KWFB_DMG_EMPTY);
++	atomic_set(&kwfb_dmg.y1, 0);
++	atomic_inc_return(&kwfb_dmg.seq);
++	mutex_unlock(&kwfb.dmg_lock);
++}
++
+ /*
+  * Clamp a size to the limits; if it has more pixels than one allocation
+  * can hold, divide both sides by the smallest integer that makes it fit.
+@@ -194,6 +381,7 @@ static void kwfb_install(struct fb_info *info, void *p, size_t size, u32 w,
+ 	size_t old_size = kwfb.alloc;
+ 	u32 mm = 0;
+ 
++	kwfb_dmg_reset();
+ 	kwfb.pixels = p;
+ 	kwfb.alloc = size;
+ 	kwfb.width = w;
+@@ -310,7 +498,13 @@ static void kwfb_vm_open(struct vm_area_struct *vma)
+ 
+ static void kwfb_vm_close(struct vm_area_struct *vma)
+ {
+-	atomic_dec(&kwfb.maps);
++	if (!atomic_dec_and_test(&kwfb.maps) || !kwfb.track)
++		return;
++	/* The last mapping: its file (and mapping) may go after this. */
++	mutex_lock(&kwfb.dmg_lock);
++	kwfb.mapping = NULL;
++	atomic_set(&kwfb_dmg.valid, 1);
++	mutex_unlock(&kwfb.dmg_lock);
+ }
+ 
+ static const struct vm_operations_struct kwfb_vm_ops = {
+@@ -318,6 +512,52 @@ static const struct vm_operations_struct kwfb_vm_ops = {
+ 	.close	= kwfb_vm_close,
+ };
+ 
++/* Damage tracking: the pages are faulted in (read-only until a write, below). */
++static vm_fault_t kwfb_vm_fault(struct vm_fault *vmf)
++{
++	struct page *page;
++
++	/* The buffer does not change while it is mapped (kwfb_check_var()). */
++	if (!kwfb.pixels || vmf->pgoff >= kwfb.alloc >> PAGE_SHIFT)
++		return VM_FAULT_SIGBUS;
++	page = virt_to_page(kwfb.pixels + (vmf->pgoff << PAGE_SHIFT));
++	get_page(page);
++	vmf->page = page;
++	return 0;
++}
++
++/* The first write to a page since it was (re)protected. */
++static vm_fault_t kwfb_vm_mkwrite(struct vm_fault *vmf)
++{
++	unsigned long i = vmf->pgoff;
++
++	mutex_lock(&kwfb.dmg_lock);
++	if (!kwfb.pixels || i >= kwfb.alloc >> PAGE_SHIFT) {
++		mutex_unlock(&kwfb.dmg_lock);
++		return VM_FAULT_SIGBUS;
++	}
++	if (!test_and_set_bit(i, kwfb.dirty))
++		kwfb_dmg_live_page(i);
++	/*
++	 * Locked until the fault has made the PTE writable (VM_FAULT_LOCKED:
++	 * the caller unlocks it then), so that kwfb_dmg_work() cannot protect
++	 * the page before. The page has no mapping of its own, so the generic
++	 * path, which locks it itself, would retry the fault for ever.
++	 */
++	lock_page(vmf->page);
++	mutex_unlock(&kwfb.dmg_lock);
++	schedule_delayed_work(&kwfb.dmg_work,
++			      msecs_to_jiffies(KWFB_DMG_DELAY_MS));
++	return VM_FAULT_LOCKED;
++}
++
++static const struct vm_operations_struct kwfb_vm_track_ops = {
++	.open		= kwfb_vm_open,
++	.close		= kwfb_vm_close,
++	.fault		= kwfb_vm_fault,
++	.page_mkwrite	= kwfb_vm_mkwrite,
++};
++
+ static int kwfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+ {
+ 	unsigned long size = vma->vm_end - vma->vm_start;
+@@ -330,6 +570,25 @@ static int kwfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+ 	if (pgoff >= kwfb.alloc >> PAGE_SHIFT ||
+ 	    size > kwfb.alloc - (pgoff << PAGE_SHIFT))
+ 		return -EINVAL;
++	if (kwfb.track) {
++		/*
++		 * Write-notify (vma_set_page_prot() after this sees
++		 * page_mkwrite): every page starts read-only. One file has
++		 * mappings at a time (one user open file, and its release
++		 * comes after its last munmap), so one address_space holds
++		 * them all; if not, writes are no longer reported.
++		 */
++		mutex_lock(&kwfb.dmg_lock);
++		if (!kwfb.mapping || !atomic_read(&kwfb.maps))
++			kwfb.mapping = vma->vm_file->f_mapping;
++		else if (kwfb.mapping != vma->vm_file->f_mapping)
++			atomic_set(&kwfb_dmg.valid, 0);
++		mutex_unlock(&kwfb.dmg_lock);
++		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++		vma->vm_ops = &kwfb_vm_track_ops;
++		atomic_inc(&kwfb.maps);
++		return 0;
++	}
+ 	err = remap_pfn_range(vma, vma->vm_start,
+ 			      PHYS_PFN(virt_to_phys(kwfb.pixels)) + pgoff,
+ 			      size, vma->vm_page_prot);
+@@ -340,11 +599,27 @@ static int kwfb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+ 	return 0;
+ }
+ 
++/* write(): fbdev's, then the rows it wrote. */
++static ssize_t kwfb_write(struct fb_info *info, const char __user *buf,
++			  size_t count, loff_t *ppos)
++{
++	loff_t pos = *ppos;
++	ssize_t ret = fb_sys_write(info, buf, count, ppos);
++	int y0, y1;
++
++	if (ret > 0 && kwfb.track) {
++		kwfb_dmg_span(pos, ret, &y0, &y1);
++		kwfb_dmg_rows(y0, y1);
++	}
++	return ret;
++}
++
+ static const struct fb_ops kwfb_ops = {
+ 	.owner		= THIS_MODULE,
+ 	.fb_open	= kwfb_open,
+ 	.fb_release	= kwfb_release,
+-	__FB_DEFAULT_SYSMEM_OPS_RDWR,
++	.fb_read	= fb_sys_read,
++	.fb_write	= kwfb_write,
+ 	.fb_check_var	= kwfb_check_var,
+ 	.fb_set_par	= kwfb_set_par,
+ 	.fb_mmap	= kwfb_mmap,
+@@ -373,6 +648,9 @@ static int __init kwfb_init(void)
+ 		platform_device_unregister(pdev);
+ 		return -ENOMEM;
+ 	}
++	mutex_init(&kwfb.dmg_lock);
++	INIT_DELAYED_WORK(&kwfb.dmg_work, kwfb_dmg_work);
++	kwfb.track = wasm_driver_fb_damage_init(&kwfb_dmg) == 0;
+ 	info->fbops = &kwfb_ops;
+ 	info->flags = FBINFO_VIRTFB;
+ 
+@@ -395,8 +673,8 @@ static int __init kwfb_init(void)
+ 		return err;
+ 	}
+ 	kwfb.info = info;
+-	fb_info(info, "kwfb host display, mode chosen at open (up to %lu KiB)\n",
+-		KWFB_MAX_BYTES / 1024);
++	fb_info(info, "kwfb host display, mode chosen at open (up to %lu KiB)%s\n",
++		KWFB_MAX_BYTES / 1024, kwfb.track ? ", damage reported" : "");
+ 	return 0;
+ }
+ device_initcall(kwfb_init);

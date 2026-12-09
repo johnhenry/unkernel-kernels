@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dib <dib@localhost>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] wasm: kwinput: room for a burst of keys in the keyboard's
+ evdev buffer
+
+evdev gives each reader of a device a buffer of eight packets of the
+device's events per packet, at least 64 events (evdev_compute_buffer_size).
+kwinput's keyboard sets no hint and the estimate for a keyboard without
+axes is 8 events, so every reader got the minimum, 64 events: 32 key
+transitions, each with its EV_SYN. The interrupt handler reports every
+event the host queued since the last interrupt at once; keys typed or
+pasted while the reader was busy (an X server drawing) overflowed the
+buffer, and evdev then drops ALL unread events, so a whole command
+vanished. Under Node a burst of 15 key presses sent at once arrived and
+one of 16 never did.
+
+Set 256 events per packet on the keyboard: 2048 events, 1024 key
+transitions, 32 KiB per reader. A pasted line of 200 characters is at
+most 1600 events, every character shifted. The mouse and the tablet keep
+the estimate (128 events each, from their axes).
+---
+ drivers/input/kwinput.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/input/kwinput.c b/drivers/input/kwinput.c
+index 39d2d9c..38ed365 100644
+--- a/drivers/input/kwinput.c
++++ b/drivers/input/kwinput.c
+@@ -57,6 +57,7 @@ struct kwinput_event {
+ #define KWINPUT_NDEV		3
+ #define KWINPUT_ABS_MAX		32767
+ #define KWINPUT_BATCH		64
++#define KWINPUT_KBD_EVENTS_PER_PACKET	256
+ 
+ /* Host imports, module "unkernel". None of them suspends. */
+ /* < 0: no input devices (the host has no display). */
+@@ -180,6 +181,18 @@ static int __init kwinput_init(void)
+ 	__set_bit(EV_KEY, kbd->evbit);
+ 	for (code = KEY_ESC; code < BTN_MISC; code++)
+ 		__set_bit(code, kbd->keybit);
++	/*
++	 * Room for a burst of keys. evdev sizes each reader's buffer from the
++	 * events per packet (eight packets, at least 64 events, rounded up to
++	 * a power of two), and the estimate for a keyboard without axes is
++	 * the minimum: 64 events, 32 key transitions with their EV_SYN. The
++	 * handler reports every event the host queued since the last interrupt
++	 * at once, so keys typed or pasted while the reader (an X server) was
++	 * busy overflowed it, and evdev then drops every event not yet read.
++	 * 256 gives 2048 events, 1024 transitions (32 KiB per reader): a pasted
++	 * line of 200 characters is at most 1600 events, every one shifted.
++	 */
++	input_set_events_per_packet(kbd, KWINPUT_KBD_EVENTS_PER_PACKET);
+ 
+ 	input_set_capability(mouse, EV_REL, REL_X);
+ 	input_set_capability(mouse, EV_REL, REL_Y);
+-- 
+2.55.0
+
