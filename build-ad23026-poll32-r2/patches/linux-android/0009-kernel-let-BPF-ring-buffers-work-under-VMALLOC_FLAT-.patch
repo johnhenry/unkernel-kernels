@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 01:09:46 +0530
+Subject: [PATCH 09/16] kernel: let BPF ring buffers work under VMALLOC_FLAT in
+ the android variant
+
+A BPF ring buffer vmaps its meta pages and then its data pages twice in
+a row, which VMALLOC_FLAT cannot (it maps only consecutive pages, and
+never one page at two addresses), so every ring buffer map failed with
+-ENOMEM: Android's netd.o (packet_trace_ringbuf, 32 KiB) fails as a
+whole, and so do the memevents and uprobestats objects (4 KiB rings).
+
+A new generic patch, after BPF_CGDEV_ONLY, adds
+KW_ANDROID_BPF_RINGBUF_FLAT, off by default: a ring is one contiguous
+block with a shadow of its data pages; the part of a record that runs
+past the end goes into the shadow and is copied to the start of the
+data at commit (before the busy bit clears), and mmap still shows user
+space the data pages twice in a row. Rings of up to 1 MiB. The block
+ignores the map's NUMA node (wasm has one). User ring buffers map the
+same way, but their kernel side is left as it is: the drain helper's
+callback needs a JIT, and wasm has no eBPF JIT. With the option off,
+ringbuf.c compiles as before. android.config turns it on.
+
+kwtest's "bpf ringbuf" check sends 96 records of 8 to 1536 bytes
+through a 4 KiB ring from a socket filter (bpf_ringbuf_output()), 17 of
+them past the end, and reads every byte through the mapping, consuming
+each record and in overwrite mode. With the copy at commit left out,
+the 17 records past the end come out wrong.
+
+Size (2026-12-04): vmlinux32.wasm UP +871 B, SMP +851 B; the bundle
+unkernel.wasm +656 B raw, and its gzip -9 size moves within its
+compression noise (+367 B).
+
+(wasmdroid fork Aditya1404Sal/unkernel commit b0d5af080c78a56d4558801336d59fd3cb764805, its change to the kernel tree)
+---
+ kernel/bpf/Kconfig   | 14 +++++++
+ kernel/bpf/ringbuf.c | 95 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 109 insertions(+)
+
+diff --git a/kernel/bpf/Kconfig b/kernel/bpf/Kconfig
+index ba2fa4ce4..09b2875f9 100644
+--- a/kernel/bpf/Kconfig
++++ b/kernel/bpf/Kconfig
+@@ -54,6 +54,20 @@ config BPF_CGDEV_ONLY
+ 
+ 	  If unsure, say N.
+ 
++# On only in the android variant (arch/wasm/configs/android.config).
++config KW_ANDROID_BPF_RINGBUF_FLAT
++	bool "BPF ring buffers without a double kernel mapping (android variant)"
++	depends on BPF_SYSCALL && VMALLOC_FLAT
++	help
++	  VMALLOC_FLAT cannot map a page at two kernel addresses, so BPF ring
++	  buffers (which map their data pages twice in a row) fail with
++	  -ENOMEM. With this option a ring buffer is one contiguous block:
++	  meta pages, data pages and a shadow of the data pages. A record
++	  that runs past the end is copied from the shadow to the start of
++	  the data; userspace still maps the data pages twice. Rings of up
++	  to 1 MiB with 4 KiB pages. Only for the android variant; if
++	  unsure, say N.
++
+ config BPF_JIT
+ 	bool "Enable BPF Just In Time compiler"
+ 	depends on BPF
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+index 3f1013d80..2a0da317b 100644
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -90,6 +90,7 @@ struct bpf_ringbuf_hdr {
+ 	u32 pg_off;
+ };
+ 
++#ifndef CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT
+ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+ {
+ 	const gfp_t flags = GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
+@@ -150,6 +151,50 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+ 	bpf_map_area_free(pages);
+ 	return NULL;
+ }
++#else
++/*
++ * VMALLOC_FLAT cannot map a page twice. One contiguous block holds the meta
++ * pages, the data pages and a shadow of the data pages: a record that runs
++ * past the end runs into the shadow, and commit copies that part to the
++ * start of the data. rb->pages lists the data pages twice for userspace.
++ */
++static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
++{
++	const gfp_t flags = GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
++			    __GFP_NOWARN | __GFP_ZERO;
++	int nr_meta_pages = RINGBUF_NR_META_PAGES;
++	int nr_data_pages = data_sz >> PAGE_SHIFT;
++	int nr_pages = nr_meta_pages + 2 * nr_data_pages;
++	size_t size = (size_t)nr_pages << PAGE_SHIFT;
++	struct page **pages;
++	struct bpf_ringbuf *rb;
++	int i;
++
++	/* 1 MiB of data at most with 4 KiB pages and MAX_PAGE_ORDER 10 */
++	if (get_order(size) > MAX_PAGE_ORDER)
++		return NULL;
++	pages = bpf_map_area_alloc(nr_pages * sizeof(*pages), numa_node);
++	if (!pages)
++		return NULL;
++	/*
++	 * No numa_node: wasm, the one user of VMALLOC_FLAT, has a single
++	 * node, and alloc_pages_exact_nid() is __meminit.
++	 */
++	rb = alloc_pages_exact(size, flags);
++	if (!rb) {
++		bpf_map_area_free(pages);
++		return NULL;
++	}
++	for (i = 0; i < nr_meta_pages + nr_data_pages; i++)
++		pages[i] = virt_to_page((void *)rb + ((size_t)i << PAGE_SHIFT));
++	for (i = 0; i < nr_data_pages; i++)
++		pages[nr_meta_pages + nr_data_pages + i] = pages[nr_meta_pages + i];
++	kmemleak_not_leak(pages);
++	rb->pages = pages;
++	rb->nr_pages = nr_pages;
++	return rb;
++}
++#endif
+ 
+ static void bpf_ringbuf_notify(struct irq_work *work)
+ {
+@@ -225,6 +270,7 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
+ 	return &rb_map->map;
+ }
+ 
++#ifndef CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT
+ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
+ {
+ 	irq_work_sync(&rb->work);
+@@ -240,6 +286,43 @@ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
+ 		__free_page(pages[i]);
+ 	bpf_map_area_free(pages);
+ }
++#else
++static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
++{
++	struct page **pages = rb->pages;
++
++	irq_work_sync(&rb->work);
++	free_pages_exact(rb, (size_t)rb->nr_pages << PAGE_SHIFT);
++	bpf_map_area_free(pages);
++}
++
++/* Maps from rb->pages, so userspace never sees the shadow; same checks as remap_vmalloc_range(). */
++static int bpf_ringbuf_remap(struct vm_area_struct *vma, struct bpf_ringbuf *rb,
++			     unsigned long pgoff)
++{
++	unsigned long i, n = vma_pages(vma), nr = rb->nr_pages;
++	int err;
++
++	if (pgoff > nr || n > nr - pgoff)
++		return -EINVAL;
++	for (i = 0; i < n; i++) {
++		err = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT), rb->pages[pgoff + i]);
++		if (err)
++			return err;
++	}
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++	return 0;
++}
++
++/* Copies the part of a record body past the end of the data from the shadow to the start. */
++static void bpf_ringbuf_wrap_copy(struct bpf_ringbuf *rb, void *body, u32 len)
++{
++	void *end = rb->data + rb->mask + 1;
++
++	if (body + len > end)
++		memcpy(rb->data, end, body + len - end);
++}
++#endif
+ 
+ static void ringbuf_map_free(struct bpf_map *map)
+ {
+@@ -283,9 +366,13 @@ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma
+ 		if (vma->vm_pgoff != 0 || vma->vm_end - vma->vm_start != PAGE_SIZE)
+ 			return -EPERM;
+ 	}
++#ifdef CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT
++	return bpf_ringbuf_remap(vma, rb_map->rb, vma->vm_pgoff + RINGBUF_PGOFF);
++#else
+ 	/* remap_vmalloc_range() checks size and offset constraints */
+ 	return remap_vmalloc_range(vma, rb_map->rb,
+ 				   vma->vm_pgoff + RINGBUF_PGOFF);
++#endif
+ }
+ 
+ static int ringbuf_map_mmap_user(struct bpf_map *map, struct vm_area_struct *vma)
+@@ -302,8 +389,12 @@ static int ringbuf_map_mmap_user(struct bpf_map *map, struct vm_area_struct *vma
+ 			 */
+ 			return -EPERM;
+ 	}
++#ifdef CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT
++	return bpf_ringbuf_remap(vma, rb_map->rb, vma->vm_pgoff + RINGBUF_PGOFF);
++#else
+ 	/* remap_vmalloc_range() checks size and offset constraints */
+ 	return remap_vmalloc_range(vma, rb_map->rb, vma->vm_pgoff + RINGBUF_PGOFF);
++#endif
+ }
+ 
+ /*
+@@ -566,6 +657,10 @@ static void bpf_ringbuf_commit(void *sample, u64 flags, bool discard)
+ 	hdr = sample - BPF_RINGBUF_HDR_SZ;
+ 	rb = bpf_ringbuf_restore_from_rec(hdr);
+ 	new_len = hdr->len ^ BPF_RINGBUF_BUSY_BIT;
++#ifdef CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT
++	/* before the busy bit goes: the consumer reads the start through its second mapping */
++	bpf_ringbuf_wrap_copy(rb, sample, new_len);
++#endif
+ 	if (discard)
+ 		new_len |= BPF_RINGBUF_DISCARD_BIT;
+ 

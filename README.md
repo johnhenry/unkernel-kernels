@@ -11,6 +11,7 @@ with the features containers need that the stock kernel leaves out, and the reci
 | `unkernel-net`, `unkernel-netfilter` (release `v040e142`) | The earlier builds, **without the fix. Superseded: do not use them where memory can run out** | 11.6 / 12.1 MB |
 | `unkernel-stock-ad23026`, `unkernel-net-ad23026`, `unkernel-netfilter-ad23026` (release `vad23026`) | **Experimental**, for a newer unkernel: see [the section below](#experimental-kernels-for-a-newer-unkernel-upstream-commit-ad23026). They do not work with the SDK the other rows are for | 12.7 / 12.7 / 12.7 MB |
 | `unkernel-stock-ad23026-poll32`, `unkernel-net-ad23026-poll32`, `unkernel-netfilter-ad23026-poll32` (release `vad23026-poll32`) | **Experimental**, the same three builds with one change, and **superseding the `vad23026` files**: see [the section below](#experimental-the-ad23026-kernels-with-the-timer-poll-once-per-32-calls-poll32) | 12.7 / 12.7 / 12.7 MB |
+| `unkernel-cgdev-ad23026-poll32-r2`, `unkernel-net-ad23026-poll32-r2`, `unkernel-netfilter-ad23026-poll32-r2` (release `vad23026-poll32-r2`) | **Experimental**, the `-poll32` builds with patch set r2 (keyboard burst buffer, touch mode, framebuffer damage rows, four upstream fixes, general fixes), **superseding the `net`/`netfilter` `-poll32` files**: see [the section below](#experimental-patch-set-r2-on-the-ad23026-poll32-kernels--poll32-r2) | 12.7 / 12.7 / 12.7 MB |
 
 Download them from the [releases](../../releases) (the `-tickfix` files are in `v040e142-tickfix`), or as OCI artifacts from
 `ghcr.io/johnhenry/unkernel-kernels` (tags `stock-tickfix-040e142`, `net-tickfix-040e142`, `netfilter-tickfix-040e142`; one
@@ -82,6 +83,29 @@ all matter. Not tested: Python, Node, other x86-64 distributions' roots, i386, a
 
 The builds are published, when a run is asked to, only as the rolling tags `x86exp-stock`, `x86exp-net` and `x86exp-netfilter` (and `<kind>-<short commit>-x86exp`) and the
 pre-release `x86exp`, never as `edge`, a pinned release or the latest release. They work only with the SDK package of the same run (`unkernel-x86exp.tgz`).
+
+## Experimental: patch set r2 on the ad23026 `-poll32` kernels (`-poll32-r2`)
+
+Release [`vad23026-poll32-r2`](../../releases/tag/vad23026-poll32-r2) and OCI tags `cgdev-ad23026-poll32-r2`, `net-ad23026-poll32-r2`, `netfilter-ad23026-poll32-r2`
+hold three kernels built from upstream commit `ad2302694d52105f94d9ea5afeaf92ad22deca12` with the `-poll32` change plus patch set r2. Each kernel's
+`patches-<variant>.txt` (in the release and in [`configs/ad23026-poll32-r2/`](configs/ad23026-poll32-r2)) lists every commit on top of upstream, oldest first,
+and the sha256 of every patch file. In short:
+
+- `linux-kwinput/0001`: room for a burst of keys in the keyboard's evdev buffer (a fast paste no longer loses keys).
+- `linux-kwinput/0002`: `kwinput.touch=1` on the kernel command line makes the tablet a one-finger touchscreen (`INPUT_PROP_DIRECT`, `BTN_TOUCH`). Off by default.
+- `linux-kwfb/0001`: the framebuffer reports which rows changed, so the host redraws only those.
+- `linux-upstream/0001`–`0004`: upstream unkernel pull requests #206, #207, #208 and #215, merged upstream after `ad23026` and carried here as patches
+  (a frozen cgroup can be snapshotted; `MADV_WIPEONFORK` pages are wiped after a restore; a user fault above `TASK_SIZE` is logged; per-CPU memory stays available on SMP when the page cache fills RAM).
+- `linux-general/`: park points for kauditd and psimon, arm64's tagged-address ABI, `/proc/config.gz`, and two DRM fence fixes.
+
+| File | What it is | Bytes | sha256 |
+|---|---|---|---|
+| `unkernel-cgdev-ad23026-poll32-r2.wasm` | Stock plus bpf(2) for cgroup device programs only (`CONFIG_BPF_CGDEV_ONLY`; no maps, no other program types), with r2 (`7.3.4+`) | 12,728,430 | `9c1db7e311c7bc1078b5f4c0daa5f9d6695a0af3ec619247531c6d9023bf6730` |
+| `unkernel-net-ad23026-poll32-r2.wasm` | As `unkernel-net-ad23026-poll32.wasm`, with r2 (`7.3.4-dib-net+`) | 12,696,665 | `685656bbc87f39d0dacaeba9d59f5dfb74977de3538b9cf0a06e4390e5bb5331` |
+| `unkernel-netfilter-ad23026-poll32-r2.wasm` | As `unkernel-netfilter-ad23026-poll32.wasm`, with r2 (`7.3.4-dib-netfilter+`) | 12,717,251 | `7bd43b45e4a53697480aab4a197e8dc70cac7ff55989c34b1e8f5dc3a8afecbb` |
+
+The recipe is [`build-ad23026-poll32-r2/`](build-ad23026-poll32-r2) (`PATCHSET=r2 build.sh cgdev`, `net`, `netfilter`). The one-CPU configurations are unchanged from
+`-poll32`; the SMP ones gain `CONTIG_ALLOC`, `MEMORY_ISOLATION` and `PAGE_BLOCK_MAX_ORDER=6` for #215.
 
 ## Experimental: the ad23026 kernels with the timer poll once per 32 calls (`-poll32`)
 

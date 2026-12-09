@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aditya Salunkhe <aditya.salunkh919@gmail.com>
+Date: Thu, 3 Dec 2026 00:31:11 +0530
+Subject: [PATCH 03/16] kernel: wipe MADV_WIPEONFORK ranges after a restore
+
+Every machine restored from one snapshot runs the snapshot's processes on,
+as a fork's children do, but user space was never told. The restore
+reseeds the kernel's CRNG, yet libraries that keep their own generator in
+process memory (BoringSSL's fork flag, glibc's getrandom states) detect a
+fork only through a MADV_WIPEONFORK page that fork() leaves empty in the
+child. Restored, that page kept its contents, so every restore of one
+snapshot drew the same random bytes again: a BoringSSL client sent the
+same ClientHello random and key shares after each of four restores.
+
+In the arch patch (a fixup, autosquashed), kwparkd now zaps every
+MADV_WIPEONFORK range right after the reseed and before any task resumes,
+as dup_mmap() leaves it in a child. Each process's mm is taken through
+any of its live threads (find_lock_task_mm()), so a process whose main
+thread exited is wiped too, and the array of mms is allocated with
+__GFP_NORETRY: the threads that reclaim could wait for are parked.
+/proc/kwpark counts the ranges a restore wiped (wiped N); the console
+gets no line.
+
+(wasmdroid fork Aditya1404Sal/unkernel commit 6b4bb59ec54752bbf57194ba90f2917be1980431, its change to the kernel tree)
+---
+ arch/wasm/kernel/park.c | 85 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+index 377819fcf..5cf629632 100644
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -40,9 +40,11 @@
+  * snapshot enters at kw_resume (entry.S) instead of _start, on a fresh
+  * stack as the idle task: __kw_resume() tells kwemu that the host changed
+  * and resumes kwparkd alone, which steps the realtime clock, reseeds the
+- * RNG (two restores of one snapshot must not share its output), runs the
+- * restore notifiers (kwvsock resets its connections, which the new host
+- * does not have) and then resumes everything else. A task woken before
++ * RNG (two restores of one snapshot must not share its output), wipes
++ * every MADV_WIPEONFORK range as fork() does in a child (so that user
++ * space random generators which detect a fork that way reseed too), runs
++ * the restore notifiers (kwvsock resets its connections, which the new
++ * host does not have) and then resumes everything else. A task woken before
+  * that starts on a fresh stack and waits there (kw_park_resume()).
+  *
+  * Free pages: at the consistent point the kernel also hands the host a
+@@ -110,9 +112,11 @@
+ #include <linux/memblock.h>
+ #include <linux/mmzone.h>
+ #include <linux/notifier.h>
++#include <linux/oom.h>
+ #include <linux/proc_fs.h>
+ #include <linux/random.h>
+ #include <linux/sched.h>
++#include <linux/sched/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+@@ -151,6 +155,8 @@ static int kw_park_snap_req, kw_park_snap;
+ static int kw_park_drop_req, kw_park_drop;
+ /* The last cycle's sync and cache drop, which kw_park_us leaves out. */
+ static u64 kw_park_drop_us;
++/* The MADV_WIPEONFORK ranges the last cycle wiped (a restore's). */
++static unsigned int kw_park_wiped;
+ /* Resumed from a snapshot: kwparkd finishes the resume. */
+ static int kw_park_restored;
+ /* Free pages at the snapshot point, one bit per pfn (kw_park_mark_free). */
+@@ -561,6 +567,7 @@ static void kw_park_cycle(void)
+ 	kw_park_t0 = ktime_get_ns();
+ 	kw_park_nr_users = kw_park_nr_kthreads = 0;
+ 	kw_park_nr_free = 0;	/* /proc/kwpark: this cycle's snapshot's */
++	kw_park_wiped = 0;
+ 	if (!kw_park_phase(&kw_park_users, false, deadline) &&
+ 	    !kw_park_settle_work(deadline) &&
+ 	    !kw_park_phase(&kw_park_kthreads, true,
+@@ -1067,6 +1074,72 @@ static void kw_park_wait_cpus(void)
+ }
+ #endif
+ 
++/*
++ * After a restore, before any task runs: each process of the snapshot now
++ * runs on in every machine restored from it, as a fork's child does. Give
++ * every MADV_WIPEONFORK range the child's empty slate (dup_mmap()), so that
++ * user space that detects a fork through such a page (BoringSSL's fork
++ * flag, glibc's getrandom states) reseeds its random generators from the
++ * just reseeded kernel instead of repeating one stream in every machine.
++ * No mmap lock is held: user tasks are parked outside the kernel and kernel
++ * threads at their park points.
++ */
++static void kw_park_wipe_on_fork(void)
++{
++	unsigned int max = 0, n = 0, wiped = 0, i, j;
++	struct task_struct *p, *t;
++	struct mm_struct **mms;
++
++	rcu_read_lock();
++	for_each_process(p)
++		max++;
++	rcu_read_unlock();
++	/* Little reclaim: the threads that reclaim would wait for are parked. */
++	mms = kvmalloc_array(max, sizeof(*mms),
++			     GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
++	if (!mms) {
++		pr_err("park: no memory to wipe the MADV_WIPEONFORK ranges after the restore\n");
++		return;
++	}
++	rcu_read_lock();
++	for_each_process(p) {
++		if (n == max)
++			break;
++		if (p->flags & PF_KTHREAD)
++			continue;
++		/* Any live thread's: a leader that exited (pthread_exit()) has none. */
++		t = find_lock_task_mm(p);
++		if (!t)
++			continue;
++		mms[n] = t->mm;
++		mmget(mms[n++]);
++		task_unlock(t);
++	}
++	rcu_read_unlock();
++	for (i = 0; i < n; i++) {
++		struct mm_struct *mm = mms[i];
++		struct vm_area_struct *vma;
++		VMA_ITERATOR(vmi, mm, 0);
++
++		/* Processes that share one mm (CLONE_VM): once. */
++		for (j = 0; j < i && mms[j] != mm; j++)
++			;
++		if (j == i) {
++			mmap_read_lock(mm);
++			for_each_vma(vmi, vma) {
++				if (vma_test(vma, VMA_WIPEONFORK_BIT)) {
++					zap_vma(vma);
++					wiped++;
++				}
++			}
++			mmap_read_unlock(mm);
++		}
++		mmput(mm);
++	}
++	kvfree(mms);
++	kw_park_wiped = wiped;
++}
++
+ /*
+  * kwparkd, first thing after a restore: then nothing else has run yet (a
+  * task woken meanwhile only waited again, kw_park_resume()).
+@@ -1083,6 +1156,7 @@ static void kw_park_after_restore(void)
+ 	if (!wasi_random_get(wasi_ptr(kw_park_seed), sizeof(kw_park_seed)))
+ 		add_vmfork_randomness(kw_park_seed, sizeof(kw_park_seed));
+ 	memzero_explicit(kw_park_seed, sizeof(kw_park_seed));
++	kw_park_wipe_on_fork();
+ 	/* Before anything else runs; on SMP kwparkd is on CPU 0, where the device imports answer. */
+ 	blocking_notifier_call_chain(&kw_park_restore_chain, 0, NULL);
+ 	WRITE_ONCE(kw_park_restored, 0);
+@@ -1129,10 +1203,11 @@ void kw_park_request(void)
+ 
+ static int kw_park_show(struct seq_file *m, void *v)
+ {
+-	seq_printf(m, "requests %u done %u result %d users %u kthreads %u us %llu blocker %s free %lu drop %llu\n",
++	seq_printf(m, "requests %u done %u result %d users %u kthreads %u us %llu blocker %s free %lu drop %llu wiped %u\n",
+ 		   (unsigned int)atomic_read(&kw_park_req), READ_ONCE(kw_park_done),
+ 		   kw_park_result, kw_park_nr_users, kw_park_nr_kthreads,
+-		   kw_park_us, kw_park_blocker, kw_park_nr_free, kw_park_drop_us);
++		   kw_park_us, kw_park_blocker, kw_park_nr_free, kw_park_drop_us,
++		   kw_park_wiped);
+ 	return 0;
+ }
+ 

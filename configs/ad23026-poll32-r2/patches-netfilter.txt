@@ -1,0 +1,34 @@
+# unkernel-netfilter-ad23026-poll32-r2: upstream pithings/unkernel ad2302694d52105f94d9ea5afeaf92ad22deca12
+# commits of the kernel tree on top of upstream's patched tree (kw-arm64-user), oldest first:
+kconfig: allow CPUSETS on uniprocessor kernels
+cpuset: define the UP no-op dl_rebuild_rd_accounting()
+dib: netfilter config fragments
+wasm: poll the timer tick once per 32 calls of cond_resched()
+wasm: kwinput: room for a burst of keys in the keyboard's evdev buffer
+kernel: let kwinput's tablet be a one-finger touchscreen (kwinput.touch=1)
+wasm: kwfb: report the damaged rows to the host
+kernel: let a frozen task leave the freezer's trap for a park cycle (#206)
+kernel: wipe MADV_WIPEONFORK ranges after a restore (#207)
+kernel: log an unhandled user fault above TASK_SIZE (#208)
+kernel: keep SMP percpu chunks available when the page cache fills RAM, so fork and cgroup mkdir do not fail (#215)
+kernel: add park points to kauditd and psimon
+kernel: add arm64's tagged address ABI (PR_SET_TAGGED_ADDR_CTRL)
+kernel: give the android variant /proc/config.gz (IKCONFIG_PROC)
+drm/drm_crtc: ensure dma_fence_ops remain valid during device unbind
+drm/drm_crtc: fix race with dma_fence_signal() in ::get_driver_name()
+# patch files (kernel-build/patches/), sha256:
+506cb2c0ba2fc669cb5d784b5e8233114d5aaab484810839f8d7fdeac035f5cc  linux/0001-kconfig-allow-CPUSETS-on-uniprocessor-kernels.patch
+acc2302c76ebbcb9731b1c8d4891c7376a183c956235f57201df01e093984fc1  linux/0002-cpuset-define-the-UP-no-op-dl_rebuild_rd_accounting.patch
+4a8a7a4f02e6ff231456cd5ca7b9513770e2878082ff6bee749d40428042f361  linux-poll/0001-wasm-poll-the-timer-tick-once-per-32-calls-of-cond_resched.patch
+d1b52829dc452b887396ce05bd936689417b2dfa6ac6d2a6045d8602eb875c78  linux-kwinput/0001-wasm-kwinput-room-for-a-burst-of-keys-in-the-keyboard-s-evdev-buffer.patch
+1d70669ecff4c68fdfcf12254e77a3639a35452b926afa94a30680d892a0cc9a  linux-kwinput/0002-kernel-let-kwinput-s-tablet-be-a-one-finger-touchscr.patch
+759a449cd93430033dbd5960fbaedf274c8044ff1e971582268b900640ba1a56  linux-kwfb/0001-wasm-kwfb-report-the-damaged-rows-to-the-host.patch
+68abd61e4541256c2ddedf9c0cfc6530c86b1264bdc3b7b56d7133a80b098c06  linux-upstream/0001-upstream-206-let-a-frozen-task-leave-the-freezer-s-trap-for-a-park-cycle.patch
+152582d0379211241a5e849fec270fd088057383a4dbc7b15a68aee246923435  linux-upstream/0002-upstream-207-wipe-MADV-WIPEONFORK-ranges-after-a-restore.patch
+9aa9175fab462ed8f2ceefaa52cbfdae540a10e57e63a47808fbc09661862b75  linux-upstream/0003-upstream-208-log-an-unhandled-user-fault-above-TASK-SIZE.patch
+f6733630287802ab8cbfb9e1632d234c76ad6a6c89f4b76bb82fad2e5c8f29c8  linux-upstream/0004-upstream-215-keep-SMP-percpu-chunks-available-when-the-page-cache-fills-R.patch
+41185c0d94cacc60750bc3f5551f142ef7642d5d8d127b5570a169773153178c  linux-general/0001-kernel-add-park-points-to-kauditd-and-psimon.patch
+4e0f9016a42ed8fea5075ee7d79a4acc68a9840ba870fa893b9ae1b0cf785cfc  linux-general/0005-kernel-add-arm64-s-tagged-address-ABI-PR_SET_TAGGED_.patch
+d078db13575f8ffafd08536f2864b071e30319e677af40c91dbb17d7daaff4fb  linux-general/0007-kernel-give-the-android-variant-proc-config.gz-IKCON.patch
+42fe7d70c270e784c27f7512193a5a2ec1615247e1aaba446a28d1d05eed54a7  linux-general/0014-drm-drm_crtc-ensure-dma_fence_ops-remain-valid-durin.patch
+e476fac1261aff4d7388d6fb78293c9f014bf34c72f29373186a5bd6293c0705  linux-general/0015-drm-drm_crtc-fix-race-with-dma_fence_signal-in-get_d.patch
