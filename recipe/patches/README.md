@@ -1,13 +1,14 @@
 # patches/ (used by recipe/build.sh for any upstream commit; written against ad23026, timer poll once per 32 calls)
 
-Every variant carries `linux-poll/`. The `net` and `netfilter` variants carry the two `linux/` patches as well.
+Every variant carries `linux-poll/`. The `net` and `netfilter` variants carry the two `linux/` patches as well. `sdk/` is for the SDK package, not a kernel.
 
 | file | applies to | origin | licence |
 |---|---|---|---|
 | `linux-poll/0001-wasm-poll-the-timer-tick-once-per-32-calls-of-cond_resched.patch` | Linux tree (arch/wasm), every variant | this repository: `KW_RESCHED_POLL` in `arch/wasm/kernel/irq.c` from 128 to 32 (one line and its comment) | GPL-2.0 (Linux kernel) |
 | `linux/0001-kconfig-allow-CPUSETS-on-uniprocessor-kernels.patch` | Linux tree (arch/wasm, single CPU) | https://github.com/gregbell/linux-wasm-unk8s commit 44faf65f, unmodified. Upstream sets `CPUSETS` in `kw_smp.config` only; the single-CPU `net` kernel needs this | GPL-2.0 (Linux kernel) |
 | `linux/0002-cpuset-define-the-UP-no-op-dl_rebuild_rd_accounting.patch` | Linux tree | the first half of the same fork's commit e0b28909, hunk unmodified, message shortened: a no-op `dl_rebuild_rd_accounting()` for single-CPU kernels with `CPUSETS`. The second half of that commit (a `get_vm_area()` stub for the BPF arena) is dropped: upstream at this commit removes the arena, and the `net` kernels do not set `BPF_SYSCALL` | GPL-2.0 |
-| `0001-build-extra-frags.patch` (generated at build time by `in-container.sh`, copy kept here) | `pithings/unkernel` `kernel/build.sh` | this repository: adds `KW_EXTRA_FRAGS` so extra fragments are merged into both the single-CPU and the SMP kernel and checked by upstream's `check_config` | GPL-2.0-or-later (upstream's licence for the script) |
+| `0001-build-extra-frags.patch` (needs upstream 7b3d700 or later) | `pithings/unkernel` `kernel/build.sh` | this repository: adds `KW_EXTRA_FRAGS` so extra fragments are merged into both the single-CPU and the SMP kernel and checked by upstream's `check_config` | GPL-2.0-or-later (upstream's licence for the script) |
+| `sdk/0001-js-core-accept-a-NetBackend-object-with-worker-true-.patch` | `pithings/unkernel` `js/`, for the SDK package | the `js/` part of upstream pull request 23 by this repository's owner (closed, not merged), rebased onto upstream 0dbb368: `createKernel({ worker: true, net })` takes a `NetBackend` object. Its tests and documentation are in the pull request, not here | MIT (upstream's licence for its JavaScript) |
 
 ## `linux-poll`: why the poll is once per 32 calls
 

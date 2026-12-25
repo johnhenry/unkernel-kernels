@@ -1,0 +1,762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dib <dib@localhost>
+Date: Sat, 5 Dec 2026 08:21:46 -0800
+Subject: [PATCH] js/core: accept a NetBackend object with worker: true, served
+ over a MessagePort
+
+createKernel({ worker: true, net }) takes a NetBackend object: it stays on
+the caller's thread and is served to the worker's NetStack over a
+MessagePort (net-port.ts: portBackend(), serveNetBackend()), with flow
+control in both directions and half-close. A { kind: "port", port } backend
+spec names a port directly, and connect() is told the guest's source
+address. UDP and ping are not forwarded.
+
+The js/ part of upstream pull request 23, rebased.
+---
+ js/core/devices.ts         |  18 +-
+ js/core/index.ts           |   4 +-
+ js/core/instance.ts        |  19 +-
+ js/core/net-port.ts        | 404 +++++++++++++++++++++++++++++++++++++
+ js/core/net.ts             |  24 ++-
+ js/core/worker-host.ts     |  33 ++-
+ js/core/worker-protocol.ts |   2 +-
+ js/node/worker.ts          |   2 +-
+ 8 files changed, 482 insertions(+), 24 deletions(-)
+ create mode 100644 js/core/net-port.ts
+
+diff --git a/js/core/devices.ts b/js/core/devices.ts
+index 8a2d66a1ac988e350d81d35004c24811978c0be5..a294f7f955d98a4c29f2e803d1fbcfa87c34fd68 100644
+--- a/js/core/devices.ts
++++ b/js/core/devices.ts
+@@ -24,8 +24,10 @@
+ //                  from the kernel bundle's unkernel.datadisk template or
+ //                  bytes; the page's /data, openDataDisk())
+ //   net    a NetStack over a backend: "direct" (Node: host sockets, the
+-//          CLI's default) or "wisp" (a Wisp server; everywhere, with
+-//          `routes` answered by fetch(), net-fetch.ts), optionally with
++//          CLI's default), "wisp" (a Wisp server; everywhere, with
++//          `routes` answered by fetch(), net-fetch.ts) or "port" (a
++//          NetBackend served on the other end of a MessagePort,
++//          net-port.ts), optionally with
+ //          `tailscale`: a Tailscale node as a layer-3 tunnel beside the
+ //          backend (tailscale/client.ts, imported only then, on the
+ //          caller's thread: in worker mode the worker's NetStack passes the
+@@ -39,6 +41,7 @@ import type { ControlState } from "./tailscale/control.ts";
+ import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
+ import { fetchRoutes } from "./net-fetch.ts";
+ import { wispBackend } from "./net-wisp.ts";
++import { portBackend } from "./net-port.ts";
+ 
+ /** The spec format. A spec may carry `v`; a factory refuses other versions. */
+ export const DEVICE_SPEC_VERSION = 1;
+@@ -111,6 +114,14 @@ export interface NetSpec extends SpecCommon {
+ 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
+ 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
+ 			routes?: Record<string, string>;
++		}
++		| {
++			kind: "port";
++			/**
++			 * One end of a MessageChannel; `serveNetBackend(otherEnd, backend)` answers on the other. In worker mode the port
++			 * is transferred to the worker (it is unusable here afterwards).
++			 */
++			port: MessagePort;
+ 		};
+ 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
+ 	hostLoopback?: boolean;
+@@ -182,7 +193,7 @@ export interface DeviceRegistry {
+ 	backends: Record<string, (spec: never, ctx: DeviceContext) => NetBackend>;
+ }
+ 
+-/** The universal kinds: "http" disks with the overlay in memory, and Wisp. */
++/** The universal kinds: "http" disks with the overlay in memory, Wisp, and a backend on a MessagePort. */
+ export const coreDevices: DeviceRegistry = {
+ 	disks: {
+ 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
+@@ -194,6 +205,7 @@ export const coreDevices: DeviceRegistry = {
+ 	backends: {
+ 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
+ 			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
++		port: (spec: Extract<NetBackendSpec, { kind: "port" }>, ctx: DeviceContext) => portBackend(spec.port, { log: ctx.log }),
+ 	},
+ };
+ 
+diff --git a/js/core/index.ts b/js/core/index.ts
+index bbcfc1089c75f3baa8b5ba6522d86b21bf644931..3d01efd4ed4b67c7bd55270c68b1046e12bfdaa1 100644
+--- a/js/core/index.ts
++++ b/js/core/index.ts
+@@ -13,12 +13,14 @@ export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeade
+ export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, isZeroBlock, kwsparseHeader, readKwsparse } from "./kwsparse.ts";
+ export type { KwsparseImage } from "./kwsparse.ts";
+ export { NetStack, ip4, ip4str } from "./net.ts";
+-export type { NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
++export type { NetAddress, NetBackend, NetConnection, NetConnectionEvents, NetStackOptions, NetStats, NetTunnel, NetTunnelResolver } from "./net.ts";
+ export { RemoteTunnel, TUNNEL_MTU } from "./net-tunnel.ts";
+ export type { NetTunnelConfig, NetTunnelStats } from "./net-tunnel.ts";
+ // Tailscale: types only here; the client is imported on demand (its own chunk).
+ export { createTailscaleClient, loadTailscale } from "./tailscale-load.ts";
+ export type { ControlState as TailscaleControlState, TailscaleClient, TailscaleClientOptions, TailscaleEvent, TailscaleExitNodeStatus, TailscaleExitStatus, TailscalePeerStatus, TailscaleRegionStatus, TailscaleState, TailscaleStats, TailscaleStatus } from "./tailscale/client.ts";
++export { NET_PORT_WINDOW, portBackend, serveNetBackend } from "./net-port.ts";
++export type { NetPortOptions, ServeNetBackendOptions } from "./net-port.ts";
+ export { wispBackend } from "./net-wisp.ts";
+ export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
+ export { fetchRoutes } from "./net-fetch.ts";
+diff --git a/js/core/instance.ts b/js/core/instance.ts
+index 727f5f0c3ac6f0d96df9974791afa34bd875c805..c8d98049ccb2ed6184c57e6c00b3fdfa610d018c 100644
+--- a/js/core/instance.ts
++++ b/js/core/instance.ts
+@@ -26,7 +26,7 @@ import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
+ import type { VaHost, VaOption } from "./va.ts";
+ import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+ import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
+-import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
++import { NetStack, isNetBackend, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+ import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
+ import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+ import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
+@@ -162,9 +162,14 @@ export interface CreateKernelOptions {
+ 	/**
+ 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
+ 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
+-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
+-	 * eth0). The instance closes it (and its backend) when the kernel exits.
+-	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
++	 * Node; the backend may also be { kind: "wisp", servers }, or
++	 * { kind: "port", port }: a backend served on the other end of a
++	 * MessagePort, net-port.ts, which carries TCP and lookups but not the
++	 * backend's udp() or ping()). Default: none
++	 * (the guest has no eth0). The instance closes it (and its backend) when
++	 * the kernel exits. Worker mode takes a spec or a NetBackend, which stays
++	 * on this thread and is served to the worker's NetStack over a
++	 * MessagePort; a NetDevice cannot cross. A spec's `tailscale` joins a tailnet
+ 	 * (Tailscale's code loads only then; its events go to onTailscale).
+ 	 */
+ 	net?: NetDevice | NetBackend | NetSpec;
+@@ -783,10 +788,6 @@ async function closeDisk(d: BlockDevice): Promise<void> {
+ 	} catch {}
+ }
+ 
+-function isBackend(n: NetDevice | NetBackend): n is NetBackend {
+-	return typeof (n as NetBackend).connect === "function" && typeof (n as NetDevice).send !== "function";
+-}
+-
+ /** A booted kernel: its console, its exit, and the low-level Kernel. */
+ export class KernelInstance implements KernelHandle {
+ 	/** The low-level runtime object (imports, memory, IRQ bits). */
+@@ -1352,7 +1353,7 @@ export async function bootLocalKernel(
+ 	try {
+ 		if (isNetSpec(opts.net) && opts.net.tailscale && !opts.netTunnel) tailscale = await startTailscale(platform.tailscale, opts.net.tailscale, opts.onTailscale, log);
+ 		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale)
+-			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
++			: isNetBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
+ 	} catch (e) {
+ 		void tailscale?.close();
+ 		throw e;
+diff --git a/js/core/net-port.ts b/js/core/net-port.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d3e8f9f604b91e8b64f535917e9acef5d34c9b1
+--- /dev/null
++++ b/js/core/net-port.ts
+@@ -0,0 +1,404 @@
++// SPDX-License-Identifier: MIT
++// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
++// A NetBackend across a MessagePort: the network stack runs in the kernel
++// worker, the backend on another thread (the one that called createKernel).
++//
++//   worker                                         owner
++//   portBackend(port) -----------------------------> serveNetBackend(port, backend)
++//     a NetBackend for the worker's NetStack            calls the real backend
++//
++// createKernel({ worker: true, net: <NetBackend> }) makes the channel and
++// runs both ends itself; { kind: "net", backend: { kind: "port", port } }
++// is the same thing for an embedder that serves the other end (a service
++// worker, another thread, a page that answers for several kernels).
++//
++// Messages are objects tagged with `t`. Worker to owner: "connect",
++// "write", "end", "destroy", "ack", "lookup", "close". Owner to worker:
++// "connected", "data", "end", "wack", "closed", "lookup-result". Each
++// connection has an `id` chosen by the worker.
++//
++// Only TCP and lookups cross: a backend's udp() and ping() are not
++// forwarded (portBackend() has neither, so the stack answers as it does for
++// any backend without them: ICMP port unreachable for UDP, ICMP
++// administratively prohibited for echo requests beyond the gateway).
++//
++// Flow control, in both directions, with byte counts instead of the
++// synchronous pause() and buffered of a local backend:
++//   * guest to backend: the worker sends each write at once and counts the
++//     bytes as `buffered` until the owner reports ("wack") that the
++//     backend's own buffer no longer holds them (`written - buffer`, after
++//     each write and on onDrain). The stack's receive window shrinks with
++//     `buffered`, so a backend that does not drain stops the guest, and at
++//     most the stack's window (256 KiB) is ever in flight.
++//   * backend to guest: the owner sends at most `window` bytes that the
++//     worker has not acknowledged ("ack"), calls the backend's pause() when
++//     that is reached, queues what a backend sends after that, and resume()s
++//     once the worker has caught up. The worker acknowledges what it
++//     delivered to the stack unless the stack paused the connection
++//     (NetStack does so at 512 KiB of unsent data), so a slow guest stops
++//     the backend.
++// Chunks cross by transfer: a Uint8Array that does not fill its ArrayBuffer
++// (a Node Buffer from the pool) is copied once first. Data handed to
++// onData() on the owner's side is detached by the call; the backend must
++// not use it after (NetStack does not either).
++import type { NetAddress, NetBackend, NetConnection, NetConnectionEvents } from "./net.ts";
++
++/** Bytes sent towards the guest without an acknowledgement, per connection. */
++export const NET_PORT_WINDOW = 256 * 1024;
++
++export interface NetPortOptions {
++	log?: (msg: string) => void;
++}
++
++export interface ServeNetBackendOptions extends NetPortOptions {
++	/** Unacknowledged bytes per connection towards the guest. Default NET_PORT_WINDOW. */
++	window?: number;
++	/** The worker closed its end (the kernel exited), or the port closed: called once, after every connection was destroyed and the backend closed. */
++	onClose?: () => void;
++}
++
++/** What crosses an error: the message, and `code` ("ENOTFOUND" makes the guest's DNS answer NXDOMAIN). */
++interface WireError {
++	message: string;
++	code?: string;
++}
++
++type ToOwner =
++	| { t: "connect"; id: number; host: string; port: number; source?: NetAddress["source"] }
++	| { t: "write"; id: number; data: Uint8Array }
++	| { t: "end"; id: number }
++	| { t: "destroy"; id: number }
++	| { t: "ack"; id: number; n: number }
++	| { t: "lookup"; rid: number; name: string }
++	| { t: "close" };
++
++type ToWorker =
++	| { t: "connected"; id: number }
++	| { t: "data"; id: number; data: Uint8Array }
++	| { t: "end"; id: number }
++	| { t: "wack"; id: number; n: number }
++	| { t: "closed"; id: number; error: WireError | null }
++	| { t: "lookup-result"; rid: number; addrs?: string[]; error?: WireError };
++
++const wireError = (e: unknown): WireError => {
++	const x = e as { message?: unknown; code?: unknown } | null;
++	return { message: typeof x?.message === "string" ? x.message : String(e), code: typeof x?.code === "string" ? x.code : undefined };
++};
++
++const fromWire = (e: WireError): Error => Object.assign(new Error(e.message), e.code === undefined ? {} : { code: e.code });
++
++/** `u8` as a chunk that can be transferred: itself if it is all of its ArrayBuffer, else a copy. */
++function transferable(u8: Uint8Array): Uint8Array {
++	const b = u8.buffer;
++	return b instanceof ArrayBuffer && u8.byteOffset === 0 && u8.byteLength === b.byteLength && b.byteLength > 0 ? u8 : new Uint8Array(u8); // not slice(): a Buffer's shares memory
++}
++
++function listen(port: MessagePort, onMessage: (msg: unknown) => void, onClose: () => void): void {
++	port.addEventListener("message", (e) => onMessage((e as MessageEvent).data));
++	// Node emits "close" when the other end goes away (a terminated worker); browsers that do not simply never fire it.
++	(port as EventTarget).addEventListener("close", onClose);
++	port.start();
++}
++
++// --- the worker's end: a NetBackend ------------------------------------------
++
++interface ClientConn {
++	ev: NetConnectionEvents;
++	/** Guest writes not yet sent (flushed once per microtask, as one transferred buffer). */
++	out: Uint8Array[];
++	outBytes: number;
++	sent: number;
++	acked: number;
++	/** The stack paused the connection: hold back the acknowledgements. */
++	paused: boolean;
++	/** Bytes delivered to the stack and not yet acknowledged to the owner. */
++	unacked: number;
++	ackScheduled: boolean;
++	flushScheduled: boolean;
++}
++
++/**
++ * The NetBackend for a NetStack in the kernel worker whose connections are
++ * made by `serveNetBackend()` on the other end of `port`. close() tells the
++ * owner (which destroys the connections and closes its backend) and closes
++ * the port.
++ */
++export function portBackend(port: MessagePort, opts: NetPortOptions = {}): NetBackend & { close(): void } {
++	const conns = new Map<number, ClientConn>();
++	const lookups = new Map<number, { resolve(a: string[]): void; reject(e: unknown): void }>();
++	let nextId = 1, nextRid = 1, closed = false;
++	const post = (msg: ToOwner, transfer?: Array<ArrayBuffer | MessagePort>) => {
++		if (closed) return;
++		try { port.postMessage(msg, transfer ?? []); } catch (e) { opts.log?.(`[net] port: ${(e as Error)?.message ?? e}`); }
++	};
++
++	/** The owner or its thread is gone: every connection and lookup fails. */
++	function lost(): void {
++		if (closed) return;
++		closed = true;
++		const err = new Error("net backend port closed");
++		for (const [id, c] of [...conns]) {
++			conns.delete(id);
++			c.ev.onClose(err);
++		}
++		for (const l of lookups.values()) l.reject(err);
++		lookups.clear();
++		port.close();
++	}
++
++	listen(port, (m) => {
++		const msg = m as ToWorker;
++		if (msg.t === "lookup-result") {
++			const l = lookups.get(msg.rid);
++			if (!l) return;
++			lookups.delete(msg.rid);
++			if (msg.error) l.reject(fromWire(msg.error));
++			else l.resolve(msg.addrs ?? []);
++			return;
++		}
++		const c = conns.get(msg.id);
++		if (!c) return;
++		switch (msg.t) {
++		case "connected": c.ev.onConnect(); break;
++		case "data": {
++			const n = msg.data.length;
++			c.unacked += n;
++			c.ev.onData(msg.data);
++			if (!c.paused) ack(msg.id, c);
++			break;
++		}
++		case "end": c.ev.onEnd(); break;
++		case "wack": c.acked += msg.n; c.ev.onDrain(); break;
++		case "closed":
++			conns.delete(msg.id);
++			c.ev.onClose(msg.error ? fromWire(msg.error) : null);
++			break;
++		}
++	}, lost);
++
++	/** Acknowledge what the stack has taken, once per microtask however many chunks came. */
++	function ack(id: number, c: ClientConn): void {
++		if (c.ackScheduled || c.unacked === 0) return;
++		c.ackScheduled = true;
++		queueMicrotask(() => {
++			c.ackScheduled = false;
++			if (c.paused || c.unacked === 0 || conns.get(id) !== c) return;
++			post({ t: "ack", id, n: c.unacked });
++			c.unacked = 0;
++		});
++	}
++
++	function flush(id: number, c: ClientConn): void {
++		c.flushScheduled = false;
++		if (!c.out.length) return;
++		const data = new Uint8Array(c.outBytes);
++		let o = 0;
++		for (const chunk of c.out) { data.set(chunk, o); o += chunk.length; }
++		c.out = [];
++		c.outBytes = 0;
++		post({ t: "write", id, data }, [data.buffer]);
++	}
++
++	return {
++		connect({ host, port: dport, source }, ev): NetConnection {
++			const id = nextId++;
++			const c: ClientConn = { ev, out: [], outBytes: 0, sent: 0, acked: 0, paused: false, unacked: 0, ackScheduled: false, flushScheduled: false };
++			if (closed) {
++				queueMicrotask(() => ev.onClose(new Error("net backend port closed")));
++			} else {
++				conns.set(id, c);
++				post({ t: "connect", id, host, port: dport, source });
++			}
++			return {
++				write(u8) {
++					if (conns.get(id) !== c || !u8.length) return;
++					// The stack's bytes may be a view of a frame it reuses: copy them now.
++					c.out.push(new Uint8Array(u8));
++					c.outBytes += u8.length;
++					c.sent += u8.length;
++					if (!c.flushScheduled) { c.flushScheduled = true; queueMicrotask(() => flush(id, c)); }
++				},
++				end() {
++					if (conns.get(id) !== c) return;
++					flush(id, c);
++					post({ t: "end", id });
++				},
++				destroy() {
++					if (conns.get(id) !== c) return;
++					conns.delete(id);
++					c.out = [];
++					post({ t: "destroy", id });
++				},
++				pause() { c.paused = true; },
++				resume() {
++					c.paused = false;
++					ack(id, c);
++				},
++				get buffered() { return c.sent - c.acked; },
++			};
++		},
++		lookup(name) {
++			if (closed) return Promise.reject(new Error("net backend port closed"));
++			return new Promise<string[]>((resolve, reject) => {
++				const rid = nextRid++;
++				lookups.set(rid, { resolve, reject });
++				post({ t: "lookup", rid, name });
++			});
++		},
++		close() {
++			if (closed) return;
++			post({ t: "close" });
++			lost();
++		},
++	};
++}
++
++// --- the owner's end: serves a real backend ------------------------------------
++
++type QueueItem = { chunk: Uint8Array } | { end: true } | { close: WireError | null };
++
++interface ServedConn {
++	handle: NetConnection | undefined;
++	queue: QueueItem[];
++	/** Bytes posted to the worker and not yet acknowledged. */
++	inflight: number;
++	/** Bytes the backend was given and bytes of those it no longer holds (reported to the worker). */
++	written: number;
++	acked: number;
++	paused: boolean;
++	done: boolean;
++}
++
++/**
++ * Serve `backend` to the portBackend() on the other end of `port`. Returns
++ * a handle whose close() destroys every connection, closes the backend and
++ * the port. The same happens when the worker closes its end (the kernel
++ * exits) or the port closes (the worker was terminated).
++ */
++export function serveNetBackend(port: MessagePort, backend: NetBackend, opts: ServeNetBackendOptions = {}): { close(): void } {
++	const window = opts.window ?? NET_PORT_WINDOW;
++	const conns = new Map<number, ServedConn>();
++	let closed = false;
++	if (backend.udp || backend.ping)
++		opts.log?.("[net] port: the backend's udp() and ping() are not forwarded to the worker; the guest gets TCP and DNS only");
++	const post = (msg: ToWorker, transfer?: Array<ArrayBuffer | MessagePort>) => {
++		if (closed) return;
++		try { port.postMessage(msg, transfer ?? []); } catch (e) { opts.log?.(`[net] port: ${(e as Error)?.message ?? e}`); }
++	};
++
++	function shutdown(): void {
++		if (closed) return;
++		for (const c of conns.values()) {
++			c.done = true;
++			try { c.handle?.destroy(); } catch {}
++		}
++		conns.clear();
++		try { backend.close?.(); } catch (e) { opts.log?.(`[net] backend close: ${(e as Error)?.message ?? e}`); }
++		closed = true;
++		port.close();
++		opts.onClose?.();
++	}
++
++	/** Post queued events in order, while the worker's window has room. */
++	function pump(id: number, c: ServedConn): void {
++		while (c.queue.length && !c.done) {
++			const item = c.queue[0]!;
++			if ("chunk" in item) {
++				if (c.inflight >= window) break;
++				c.queue.shift();
++				const data = transferable(item.chunk);
++				c.inflight += data.length;
++				post({ t: "data", id, data }, [data.buffer as ArrayBuffer]);
++			} else if ("end" in item) {
++				c.queue.shift();
++				post({ t: "end", id });
++			} else {
++				c.queue.shift();
++				c.done = true;
++				conns.delete(id);
++				post({ t: "closed", id, error: item.close });
++			}
++		}
++		if (c.done) return;
++		// Hold the backend back while the worker is behind; let it go once the worker has caught up.
++		if (!c.paused && (c.inflight >= window || c.queue.length)) {
++			c.paused = true;
++			c.handle?.pause();
++		} else if (c.paused && !c.queue.length && c.inflight < window / 2) {
++			c.paused = false;
++			c.handle?.resume();
++		}
++	}
++
++	/** Tell the worker how many of its written bytes the backend no longer holds. */
++	function report(id: number, c: ServedConn): void {
++		if (!c.handle || c.done) return;
++		const target = c.written - c.handle.buffered;
++		if (target > c.acked) {
++			post({ t: "wack", id, n: target - c.acked });
++			c.acked = target;
++		}
++	}
++
++	function open(id: number, addr: NetAddress): void {
++		const c: ServedConn = { handle: undefined, queue: [], inflight: 0, written: 0, acked: 0, paused: false, done: false };
++		conns.set(id, c);
++		const push = (item: QueueItem) => { if (!c.done) { c.queue.push(item); pump(id, c); } };
++		try {
++			c.handle = backend.connect(addr, {
++				onConnect: () => { if (!c.done) post({ t: "connected", id }); },
++				onData: (data) => push({ chunk: data }),
++				onEnd: () => push({ end: true }),
++				onDrain: () => report(id, c),
++				onClose: (err) => push({ close: err ? wireError(err) : null }),
++			});
++		} catch (e) {
++			c.done = true;
++			conns.delete(id);
++			post({ t: "closed", id, error: wireError(e) });
++			return;
++		}
++		// A backend that paused or closed while connect() was still running.
++		if (c.paused && !c.done) c.handle.pause();
++	}
++
++	listen(port, (m) => {
++		const msg = m as ToOwner;
++		switch (msg.t) {
++		case "connect": {
++			const addr: NetAddress = { host: msg.host, port: msg.port };
++			if (msg.source) addr.source = msg.source;
++			open(msg.id, addr);
++			return;
++		}
++		case "lookup":
++			// A backend that throws instead of rejecting answers like one that rejects.
++			Promise.resolve().then(() => backend.lookup(msg.name)).then(
++				(addrs) => post({ t: "lookup-result", rid: msg.rid, addrs }),
++				(e) => post({ t: "lookup-result", rid: msg.rid, error: wireError(e) }));
++			return;
++		case "close": shutdown(); return;
++		}
++		const c = conns.get(msg.id);
++		if (!c || c.done || !c.handle) return;
++		switch (msg.t) {
++		case "write":
++			c.written += msg.data.length;
++			c.handle.write(msg.data);
++			report(msg.id, c);
++			break;
++		case "end": c.handle.end(); break;
++		case "destroy":
++			c.done = true;
++			conns.delete(msg.id);
++			c.handle.destroy();
++			break;
++		case "ack":
++			c.inflight = Math.max(0, c.inflight - msg.n);
++			pump(msg.id, c);
++			break;
++		}
++	}, shutdown);
++
++	return { close: shutdown };
++}
+diff --git a/js/core/net.ts b/js/core/net.ts
+index cad77c0b1613178d86d017e5ba939d2695f56311..52e8f7b8a1041d720b641b247836c7f40dba167d 100644
+--- a/js/core/net.ts
++++ b/js/core/net.ts
+@@ -54,6 +54,19 @@ import { fold, sum16 } from "./net-checksum.ts";
+ import { FRAG_NEEDED, RewrittenFlows, TUNNEL_MTU, newTunnelStats, tunnelEgress, tunnelIngress, tunnelPass, type NetTunnelStats } from "./net-tunnel.ts";
+ import { errorText } from "./output.ts";
+ 
++/** Where a guest connection goes, and where it comes from. */
++export interface NetAddress {
++	host: string;
++	port: number;
++	/**
++	 * The guest end of the connection as the stack sees it: the guest's
++	 * address (10.0.2.15) and its source port. A guest behind its own NAT
++	 * (containers) shows the translated address and port, since that is what
++	 * leaves its eth0.
++	 */
++	source?: { host: string; port: number };
++}
++
+ /** Events a backend reports for one TCP connection. */
+ export interface NetConnectionEvents {
+ 	onConnect(): void;
+@@ -103,7 +116,7 @@ export interface NetDatagramSocket {
+ /**
+  * Transport for the guest's TCP connections, UDP flows and DNS lookups.
+  *
+- *   connect({ host, port }, events) -> NetConnection
++ *   connect({ host, port, source }, events) -> NetConnection
+  *   udp({ host, port }, events) (optional) -> NetDatagramSocket; without
+  *     it, UDP other than DHCP and DNS gets ICMP port unreachable
+  *   lookup(name) -> IPv4 dotted quads; reject with { code: "ENOTFOUND" }
+@@ -116,13 +129,18 @@ export interface NetDatagramSocket {
+  *   close() (optional) drops every connection and the transport
+  */
+ export interface NetBackend {
+-	connect(addr: { host: string; port: number }, ev: NetConnectionEvents): NetConnection;
++	connect(addr: NetAddress, ev: NetConnectionEvents): NetConnection;
+ 	udp?(addr: { host: string; port: number }, ev: NetDatagramEvents): NetDatagramSocket;
+ 	lookup(name: string): Promise<string[]>;
+ 	ping?(host: string, timeoutMs: number): Promise<boolean>;
+ 	close?(): void;
+ }
+ 
++/** A NetBackend, not a NetDevice (which has `send`). */
++export function isNetBackend(n: NetDevice | NetBackend): n is NetBackend {
++	return typeof (n as NetBackend).connect === "function" && typeof (n as NetDevice).send !== "function";
++}
++
+ /**
+  * A layer-3 tunnel beside the backend (e.g. a Tailscale node, loaded only
+  * when asked for): IPv4 packets from the guest to destinations it routes
+@@ -440,7 +458,7 @@ class TcpConn implements TcpEndpoint {
+ 	connect(): void {
+ 		const host = this.stack.backendHost(this.ip);
+ 		if (host === null) return this.refuse();
+-		this.handle = this.stack.backend.connect({ host, port: this.port }, {
++		this.handle = this.stack.backend.connect({ host, port: this.port, source: { host: ip4str(this.stack.guest), port: this.gport } }, {
+ 			onConnect: () => {
+ 				if (this.state !== "connecting") return;
+ 				this.state = "synrcvd";
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index afd5162441b1372f8a823411786a4d008937451a..f3d3e27551b2e3b5c000a9d17064b8568373bf04 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -15,6 +15,8 @@
+ 
+ import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
+ import type { TailscaleClient } from "./tailscale/client.ts";
++import { isNetBackend, type NetBackend } from "./net.ts";
++import { serveNetBackend } from "./net-port.ts";
+ import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
+ import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
+ import type { Evdev, InputState } from "./input.ts";
+@@ -51,7 +53,7 @@ import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit,
+ /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
+ const STOP_GRACE_MS = 12000;
+ const SPEC_HINT = 'pass a spec instead: { kind: "file", path } on Node, { kind: "data", template: "bundled" } or { kind: "http", url } in browsers';
+-const NET_HINT = 'pass a spec instead: { kind: "net", backend: { kind: "direct" } } on Node, or { kind: "net", backend: { kind: "wisp", servers } }';
++const NET_HINT = 'pass a NetBackend object, which stays on this thread, or a spec: { kind: "net", backend: { kind: "direct" } } on Node, { kind: "net", backend: { kind: "wisp", servers } } or { kind: "net", backend: { kind: "port", port } }';
+ const STATS_INTERVAL_MS = 500;
+ /** Packets for the guest whose connection a snapshot's commit can tell (more on the way than this fails it). */
+ const VSOCK_SENT_RING = 8192;
+@@ -66,12 +68,23 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
+ 	const d = opts.distro;
+ 	if (d !== undefined && typeof d !== "string" && !(d instanceof URL) && !isDiskSpec(d))
+ 		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url })`);
+-	if (opts.net && !isNetSpec(opts.net))
+-		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
++	if (opts.net && !isNetSpec(opts.net) && !isNetBackend(opts.net))
++		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice object, which cannot cross to the worker; ${NET_HINT}`);
+ 	if (typeof opts.vsock === "object" && opts.vsock.raw)
+ 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
+ }
+ 
++/**
++ * The network as it crosses: a spec as it is (a port in it is transferred), or a NetBackend object, which stays here:
++ * served on one end of a new channel while the worker's NetStack gets the other as a "port" spec.
++ */
++function toWorkerNet(net: CreateKernelOptions["net"], log: (msg: string) => void): [NetSpec | undefined, Array<ArrayBuffer | MessagePort>, { close(): void } | undefined] {
++	if (!net) return [undefined, [], undefined];
++	if (isNetSpec(net)) return [net, net.backend.kind === "port" ? [net.backend.port] : [], undefined];
++	const { port1, port2 } = new MessageChannel();
++	return [{ kind: "net", backend: { kind: "port", port: port2 } }, [port2], serveNetBackend(port1, net as NetBackend, { log })];
++}
++
+ /** Disk specs as they cross: template bytes copied into buffers to transfer, relative URLs made absolute. */
+ function toWorkerDisks(specs: DiskSpec[], platform: Platform): [DiskSpec[], ArrayBuffer[]] {
+ 	const transfer: ArrayBuffer[] = [];
+@@ -1281,10 +1294,11 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
+ 		}
+ 	}
+-	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
++	let spec: WorkerBootSpec, transfer: Array<ArrayBuffer | MessagePort>;
+ 	let tailscale: TailscaleClient | undefined;
+ 	const inputAbort = opts.initrd == null ? undefined : new AbortController();
+ 	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
++	let netServer: { close(): void } | undefined;
+ 	try {
+ 		const prepareKernel = async (): Promise<[WorkerSource | WebAssembly.Module, ArrayBuffer[], number?]> => {
+ 			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
+@@ -1315,8 +1329,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 			net = { ...net };
+ 			delete net.tailscale;
+ 		}
++		const [workerNet, netTransfer, server] = toWorkerNet(net, log);
++		netServer = server;
+ 		spec = {
+-			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
++			kernel, initrd, disks, distro, net: workerNet, netTunnel: tailscale?.tunnelConfig(),
+ 			...(typeof kernel === "string" ? { kernelFetch: kernelFetchOf(opts) } : {}),
+ 			cmdline: opts.cmdline,
+ 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
+@@ -1347,13 +1363,16 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 			vsockKeep,
+ 			profile: opts.profile === true ? {} : opts.profile || undefined,
+ 		};
+-		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer];
++		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer, ...netTransfer];
+ 	} catch (e) {
+ 		inputAbort?.abort(e);
+ 		void tailscale?.close();
++		netServer?.close();
+ 		vm.abandon((e as Error)?.message ?? String(e));
+ 		throw e;
+ 	}
++	// The backend and the port end the way the kernel does (a terminated worker closes its port too).
++	if (netServer) void vm.exited.then(() => netServer!.close());
+ 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
+ 	const onAbort = () => endpoint.post({ t: "abort" });
+ 	if (signal?.aborted) onAbort(); // before "boot": the worker's boot sees it aborted
+@@ -1367,6 +1386,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
+ 		if (!retry) {
+ 			void tailscale?.close();
++			netServer?.close();
+ 			vm.abandon((e as Error)?.message ?? String(e));
+ 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
+ 		}
+@@ -1376,6 +1396,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
+ 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
+ 		} catch (e2) {
+ 			void tailscale?.close();
++			netServer?.close();
+ 			vm.abandon((e2 as Error)?.message ?? String(e2));
+ 			throw e2;
+ 		}
+diff --git a/js/core/worker-protocol.ts b/js/core/worker-protocol.ts
+index 07cedc7ecd7f175cc47ab86db409cdb59e38100e..1fce5f42247971274a4f46641d58d9e8dcd69ccd 100644
+--- a/js/core/worker-protocol.ts
++++ b/js/core/worker-protocol.ts
+@@ -354,7 +354,7 @@ export interface WorkerPort {
+ 
+ /** The owner's end: a started worker running serveKernel(). */
+ export interface WorkerEndpoint {
+-	post(msg: ToWorker, transfer?: ArrayBuffer[]): void;
++	post(msg: ToWorker, transfer?: Array<ArrayBuffer | MessagePort>): void;
+ 	listen(handlers: {
+ 		message(msg: FromWorker): void;
+ 		/** An uncaught error in the worker. */
+diff --git a/js/node/worker.ts b/js/node/worker.ts
+index ce1b68d6b65a82d607812e2df6259b0be89387bb..efd0ab672adb2408381186a1f2b48c32e0e7a1e9 100644
+--- a/js/node/worker.ts
++++ b/js/node/worker.ts
+@@ -16,7 +16,7 @@ import type { WorkerEndpoint } from "../core/worker-protocol.ts";
+ export function spawnNodeWorker(): WorkerEndpoint {
+ 	const w = new Worker(new URL("./worker-entry.ts", import.meta.url));
+ 	return {
+-		post: (msg, transfer) => w.postMessage(msg, transfer),
++		post: (msg, transfer) => w.postMessage(msg, transfer as import("node:worker_threads").Transferable[]),
+ 		listen(h) {
+ 			w.on("message", h.message);
+ 			w.on("error", h.error);
+-- 
+2.55.0
+
