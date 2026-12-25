@@ -22,10 +22,8 @@ context), the same per-CPU counter.
 diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 --- a/arch/wasm/kernel/irq.c
 +++ b/arch/wasm/kernel/irq.c
-@@ -165,8 +165,12 @@ void wasm_poll_irqs(struct pt_regs *regs)
- 	irq_exit_rcu();
- }
-
+@@ -215,4 +215,8 @@
+ 
 -/* Calls of cond_resched() per poll: reading the clock is a host call. */
 -#define KW_RESCHED_POLL		128
 +/*
@@ -34,9 +32,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 + * sees the tick that lets another task run once per this many calls.
 + */
 +#define KW_RESCHED_POLL		32
-
- static DEFINE_PER_CPU(unsigned int, kw_resched_calls);
-
+ 
 --
 2.43.0
 

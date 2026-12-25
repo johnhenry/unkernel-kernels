@@ -36,8 +36,8 @@ Not checked: browsers, containers, snapshots, anything with two or more CPUs, lo
 [`tests/edge-check.mjs`](tests/edge-check.mjs); it needs only Node 24 or later and the SDK package of the same run.
 
 **Which SDK.** An edge kernel works only with the SDK package built in the same run: `unkernel-edge.tgz`, an asset of the prerelease
-[`edge`](../../releases/tag/edge) (`edge.json` and `SHA256SUMS` next to it). It is upstream's JavaScript at the same commit with the open upstream pull request 23 merged (the run fails when
-that no longer merges), its kernel is the stock build of the run, and its guest GL renderer and Vulkan translator are copied from the newest published `unkernel` package, not built here.
+[`edge`](../../releases/tag/edge) (`edge.json` and `SHA256SUMS` next to it). It is upstream's JavaScript at the same commit with [`recipe/patches/sdk/`](recipe/patches/sdk) applied (the run fails when
+that no longer applies): a network backend object for a kernel in a worker, proposed upstream as pull request 23, which was closed without being merged. Its kernel is the stock build of the run, and its guest GL renderer and Vulkan translator are copied from the newest published `unkernel` package, not built here.
 The interface between a kernel and its SDK changes between upstream commits, and an edge kernel of one week may not boot with the SDK of another.
 
 **Pulling one.** Every kernel is an OCI artifact with one `application/wasm` layer; the annotation `org.opencontainers.image.revision` is the upstream commit.

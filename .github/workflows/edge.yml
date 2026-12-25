@@ -32,9 +32,9 @@ on:
         type: boolean
         default: false
       sdk_pr:
-        description: Upstream pull request merged into the SDK source ("none" = upstream's JavaScript only)
+        description: Added to upstream's JavaScript in the SDK package - "patches" (recipe/patches/sdk), the number of an upstream pull request, or "none"
         type: string
-        default: "23"
+        default: "patches"
       report_failure:
         description: Open or update an issue when this run fails, as a scheduled run does
         type: boolean
@@ -55,8 +55,8 @@ env:
   UPSTREAM: pithings/unkernel
   # an upstream ref used when a run names none (empty: the head of upstream's default branch)
   DEFAULT_UPSTREAM_REF: ""
-  # the upstream pull request merged into the SDK source when a run names none ("none": upstream's JavaScript only)
-  DEFAULT_SDK_PR: "23"
+  # what is added to upstream's JavaScript when a run names nothing: "patches" (recipe/patches/sdk), an upstream pull request's number, or "none"
+  DEFAULT_SDK_PR: "patches"
 
 defaults:
   run:
@@ -175,7 +175,7 @@ jobs:
 
       - name: Fetch upstream
         run: recipe/build.sh fetch
-      - name: Check that the SDK source (upstream plus the pull request) merges
+      - name: Check that the SDK patches apply
         run: recipe/build.sh sdk-source
 
       - name: Cache key of the patched linker
@@ -323,7 +323,7 @@ jobs:
           cp out/unkernel-edge.tgz rel/
           jq -n --arg commit "$COMMIT" --arg run "$RUN_URL" --arg pr "$SDK_PR" --arg glvk "$(cat out/sdk-gl-vk-from.txt)" \
             --slurpfile oci result/oci-result.json --arg sdksha "$(cut -d' ' -f1 out/unkernel-edge.tgz.sha256)" --arg sdksize "$(stat -c %s out/unkernel-edge.tgz)" \
-            '{upstream: $commit, run: $run, sdk: {asset: "unkernel-edge.tgz", sha256: $sdksha, bytes: ($sdksize|tonumber), mergedUpstreamPullRequest: $pr, guestGlAndVulkanFiles: $glvk},
+            '{upstream: $commit, run: $run, sdk: {asset: "unkernel-edge.tgz", sha256: $sdksha, bytes: ($sdksize|tonumber), mergedUpstreamPullRequest: (if $pr == "patches" then "" else $pr end), patches: ($pr == "patches"), guestGlAndVulkanFiles: $glvk},
               repository: $oci[0].repository, kernels: $oci[0].kernels}' > rel/edge.json
           (cd rel && sha256sum unkernel-edge.tgz edge.json > SHA256SUMS)
           cat > notes.md <<EOF

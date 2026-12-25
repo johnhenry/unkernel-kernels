@@ -7,17 +7,20 @@
 #     toolchain                 prerequisite check, then the patched wasm-ld (skipped when it is already there, e.g. restored from a cache)
 #     variant stock|net|netfilter
 #                               build one kernel (UP and SMP, bundled) and copy it to $OUT/unkernel-<variant>-<short>-edge.wasm
-#     sdk-source                the SDK source only: upstream plus SDK_PR (fails when the pull request does not merge)
-#     sdk                       build the SDK package (upstream's JavaScript at that commit, plus the pull request named by SDK_PR) into $OUT/unkernel-edge.tgz;
+#     sdk-source                the SDK source only: upstream plus what SDK_PR names (fails when that does not apply or merge)
+#     sdk                       build the SDK package (upstream's JavaScript at that commit, plus what SDK_PR names) into $OUT/unkernel-edge.tgz;
 #                               needs the stock bundle, so `variant stock` first
 #
-# Environment: WORK (default ./work), OUT (default ./out), JOBS, SDK_PR (default 23; empty: upstream only), UPSTREAM_REPO.
+# Environment: WORK (default ./work), OUT (default ./out), JOBS, UPSTREAM_REPO, and SDK_PR, what is added to upstream's JavaScript:
+#   "patches" (patches/sdk/*.patch), the number of an upstream pull request to merge, or empty (nothing).
 # Needs: clang/lld/llvm 22, Zig 0.16, Node >= 24, cmake, ninja, flex, bison, bc, m4, e2fsprogs, patch, perl, python3, git, gcc.
 #
 # What is applied to upstream, and what happens when it no longer applies:
 #   patches/0001-build-extra-frags.patch   a two-line hook in kernel/build.sh (KW_EXTRA_FRAGS)
 #   patches/linux-poll/*.patch             Linux tree, every variant
 #   patches/linux/*.patch                  Linux tree, net and netfilter
+#   patches/sdk/*.patch                    upstream's JavaScript, for the SDK package (SDK_PR=patches)
+#   busybox_pin (below)                    the Alpine package in guest/base/pins.sh, when upstream's is no longer on the mirror
 #   fragments/*.config                     merged after upstream's own configuration; upstream's check_config fails when an option is dropped
 # A patch that does not apply stops the build with exit status 3 and an error annotation that names the patch and the tree.
 set -euo pipefail
@@ -36,13 +39,13 @@ GITID=(-c user.name=edge-build -c user.email=edge-build@localhost)
 log() { printf '\n=== [%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 df_note() { printf 'disk: %s\n' "$(df -h --output=avail,used / | tail -1 | awk '{print $1" free, "$2" used on /"}')"; }
 
-# apply_patches TREE LABEL PATCH...: git am each patch on TREE, naming the patch that fails.
+# apply_patches TREE LABEL PATCH...: git am each patch on TREE, naming the patch that fails. AM_FLAGS: further flags for git am.
 apply_patches() {
   local tree="$1" label="$2" p
   shift 2
   for p in "$@"; do
     [ -e "$p" ] || continue
-    if ! git -C "$tree" "${GITID[@]}" am -q "$p" >/tmp/am.out 2>&1; then
+    if ! git -C "$tree" "${GITID[@]}" am -q ${AM_FLAGS:-} "$p" >/tmp/am.out 2>&1; then
       git -C "$tree" am --abort >/dev/null 2>&1 || true
       cat /tmp/am.out >&2
       echo "::error title=Patch no longer applies::${p#"$HERE"/} ($label) does not apply to $tree at upstream $PIN"
@@ -74,6 +77,20 @@ hook() {
   fi
   patch -p1 -s <"$HERE/patches/0001-build-extra-frags.patch"
   echo "applied patches/0001-build-extra-frags.patch to kernel/build.sh"
+}
+
+# busybox_pin: Alpine keeps only the newest build of a package, so the file that upstream's guest/base/pins.sh names can be gone.
+# This is the build that replaced it, used only while upstream still pins the old one. When Alpine moves on again, the
+# download in `kernel/build.sh base` fails with a 404: update the three values (or drop this when upstream's pin works).
+BUSYBOX_GONE=busybox-static-1.37.0-r32.apk
+BUSYBOX_APK=busybox-static-1.37.0-r35.apk
+BUSYBOX_SHA256=dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8
+busybox_pin() {
+  cd "$SRC"
+  grep -qxF "BUSYBOX_STATIC_APK=\"$BUSYBOX_GONE\"" guest/base/pins.sh || return 0
+  sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$BUSYBOX_APK\"/" \
+    -e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$BUSYBOX_SHA256/" guest/base/pins.sh
+  echo "guest/base/pins.sh: $BUSYBOX_APK instead of $BUSYBOX_GONE"
 }
 
 toolchain() {
@@ -109,6 +126,7 @@ variant() {
     *) echo "unknown variant $V" >&2; exit 2 ;;
   esac
   hook
+  busybox_pin
   cd "$SRC"
   kwemu
   export KW_RELEASE=1 KW_SMP=1
@@ -168,14 +186,19 @@ variant() {
   log "DONE $V"
 }
 
-# the SDK source: upstream at $PIN plus the pull request named by SDK_PR; done early, so that a pull request that no longer merges fails the run in minutes
+# the SDK source: upstream at $PIN plus what SDK_PR names; done early, so that a patch or pull request that no longer fits fails the run in minutes
 sdk_source() {
   local D="$WORK/sdk"
   cd "$SRC"
   rm -rf "$D"
   git worktree add -q --detach "$D" "$PIN"
   cd "$D"
-  if [ -n "${SDK_PR:-}" ]; then
+  if [ "${SDK_PR:-}" = patches ]; then
+    log "apply patches/sdk to the SDK source"
+    # the history has the files the patches were written against, so that a patch whose surroundings moved can still be merged (-3)
+    git fetch -q --unshallow origin 2>/dev/null || true
+    AM_FLAGS=-3 apply_patches "$D" "SDK source" "$HERE"/patches/sdk/*.patch
+  elif [ -n "${SDK_PR:-}" ]; then
     log "merge upstream pull request $SDK_PR into the SDK source"
     git fetch -q --unshallow origin
     git fetch -q origin "refs/pull/$SDK_PR/head"
@@ -226,7 +249,7 @@ sdk() {
   local T
   T="$(npm pack --silent --pack-destination "$OUT" | tail -1)"
   mv "$OUT/$T" "$OUT/unkernel-edge.tgz"
-  { node -v; npm -v; pnpm --version; echo "package version: $BASEV-edge-$SHORT"; echo "merged pull request: ${SDK_PR:-none}"; } | tee "$OUT/sdk-toolchain-versions.txt"
+  { node -v; npm -v; pnpm --version; echo "package version: $BASEV-edge-$SHORT"; echo "added to upstream's JavaScript: ${SDK_PR:-nothing}"; } | tee "$OUT/sdk-toolchain-versions.txt"
   (cd "$OUT" && sha256sum unkernel-edge.tgz | tee unkernel-edge.tgz.sha256 && ls -l unkernel-edge.tgz)
   df_note
   log "DONE sdk"
