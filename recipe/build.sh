@@ -20,6 +20,7 @@
 #   patches/linux-poll/*.patch             Linux tree, every variant
 #   patches/linux/*.patch                  Linux tree, net and netfilter
 #   patches/sdk/*.patch                    upstream's JavaScript, for the SDK package (SDK_PR=patches)
+#   busybox_pin (below)                    the Alpine package in guest/base/pins.sh, when upstream's is no longer on the mirror
 #   fragments/*.config                     merged after upstream's own configuration; upstream's check_config fails when an option is dropped
 # A patch that does not apply stops the build with exit status 3 and an error annotation that names the patch and the tree.
 set -euo pipefail
@@ -78,6 +79,20 @@ hook() {
   echo "applied patches/0001-build-extra-frags.patch to kernel/build.sh"
 }
 
+# busybox_pin: Alpine keeps only the newest build of a package, so the file that upstream's guest/base/pins.sh names can be gone.
+# This is the build that replaced it, used only while upstream still pins the old one. When Alpine moves on again, the
+# download in `kernel/build.sh base` fails with a 404: update the three values (or drop this when upstream's pin works).
+BUSYBOX_GONE=busybox-static-1.37.0-r32.apk
+BUSYBOX_APK=busybox-static-1.37.0-r35.apk
+BUSYBOX_SHA256=dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8
+busybox_pin() {
+  cd "$SRC"
+  grep -qxF "BUSYBOX_STATIC_APK=\"$BUSYBOX_GONE\"" guest/base/pins.sh || return 0
+  sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$BUSYBOX_APK\"/" \
+    -e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$BUSYBOX_SHA256/" guest/base/pins.sh
+  echo "guest/base/pins.sh: $BUSYBOX_APK instead of $BUSYBOX_GONE"
+}
+
 toolchain() {
   cd "$SRC"
   log "toolchain versions"
@@ -111,6 +126,7 @@ variant() {
     *) echo "unknown variant $V" >&2; exit 2 ;;
   esac
   hook
+  busybox_pin
   cd "$SRC"
   kwemu
   export KW_RELEASE=1 KW_SMP=1
